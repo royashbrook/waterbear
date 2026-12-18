@@ -785,7 +785,8 @@ while tmux has-session -t "$NAME" 2>/dev/null; do
               { gsub(nb, " ") }
               # a faint span (2 anywhere in the SGR params) and the text it styles: ghost, drop
               { gsub(esc "\\[([0-9]+;)*2(;[0-9]+)*m[^" esc "]*", "") }
-              { gsub(esc "\\[38;5;240m[^" esc "]*", "") }
+              # mid-turn the prompt itself is gray. keep it and any text after it.
+              { gsub(esc "\\[38;5;240m *[^ " esc "❯>][^" esc "]*", "") }
               # every remaining escape sequence: styling, not content
               { gsub(esc "\\[[0-9;]*[A-Za-z]", "") }
               /^[[:space:]]*(>|❯)([[:space:]]|$)/ { l = $0; f = 1 }

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 
 const esc = "\x1b", nb = "\u00a0";
 const gray = esc + "[38;5;240msuggestion" + esc + "[0m";
+const midTurn = esc + "[38;5;240m❯" + nb + esc + "[39m";
 let failures = 0;
 for (const name of ["install", "restart", "selfcmd"]) {
   const source = readFileSync(new URL("./waterbear-" + name, import.meta.url), "utf8");
@@ -13,6 +14,11 @@ for (const name of ["install", "restart", "selfcmd"]) {
     ["blank", "❯" + nb, empty],
     ["faint", "❯ \x1b[2msuggestion\x1b[0m", empty],
     ["gray", "❯" + nb + gray, empty],
+    ["gray prompt", midTurn, empty],
+    ["gray prompt then typing", midTurn + "draft", busy],
+    ["last prompt has text", "> \n" + midTurn + "draft", busy],
+    ["gray prompt and suggestion", midTurn + gray, empty],
+    ["ascii prompt in gray", "\x1b[38;5;240m> \x1b[39m", empty],
     ["typed prefix", "❯ draft" + gray, busy],
     ["typed suffix", "❯ " + gray + "draft", busy],
     ["different color", "❯ \x1b[38;5;241mdraft", busy],
