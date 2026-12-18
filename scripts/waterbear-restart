@@ -72,10 +72,8 @@ pane_pid() { tmux list-panes -t "$1" -F '#{pane_pid}' 2>/dev/null | head -1; }
 # brew install reports "node"/"claude" here and every body reads as DRIFT (tracked in #39).
 pane_ver() { tmux list-panes -t "$1" -F '#{pane_current_command}' 2>/dev/null | head -1; }
 
-# composer + turn state from the pane, ghost-aware. the client renders autocomplete as a FAINT
-# span (SGR 2) after the prompt; a plain capture strips the styling that is the only thing
-# telling render-only ghost text from real queued input, so capture WITH escapes and drop the
-# faint spans before judging. "Press up to edit queued messages" is the 2.1.257 placeholder
+# keep escapes to drop faint or gray suggestions without dropping a typed prefix (#25).
+# "Press up to edit queued messages" is the 2.1.257 placeholder
 # for an empty composer with queued input behind it: empty for typing purposes, but the
 # turn-state check below still refuses to kill mid-turn.
 composer_idle() {
@@ -84,6 +82,8 @@ composer_idle() {
   tmux capture-pane -pe -t "$1" 2>/dev/null | awk -v nb="$nbsp" -v esc="$esc" '
     { gsub(nb, " ") }
     { gsub(esc "\\[([0-9]+;)*2(;[0-9]+)*m[^" esc "]*", "") }
+    # mid-turn the prompt itself is gray. keep it and any text after it.
+    { gsub(esc "\\[38;5;240m *[^ " esc "❯>][^" esc "]*", "") }
     { gsub(esc "\\[[0-9;]*[A-Za-z]", "") }
     /^[[:space:]]*(>|❯)([[:space:]]|$)/ { l = $0; f = 1 }
     END {
