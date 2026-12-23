@@ -25,6 +25,7 @@
 #   CLAUDE_RC_TITLE  display title in the session list (phone/desktop/claude.ai). default: NAME.
 #                    decoupled from NAME so it can be pretty (e.g. "Max - Ops") while the
 #                    internal name stays short. cosmetic , resume keys on the id, not the title.
+#   CLAUDE_RC_NO_TITLE  set 1 to omit the remote-control title. default: 0.
 #   CLAUDE_RC_DIR    working dir for the session   (default: $HOME)
 #   CLAUDE_RC_WAKE   optional first prompt to auto-run on a FRESH (re)spawn (default: none).
 #                    a respawn is a fresh session with no keyboard behind it, so if you set
@@ -72,7 +73,7 @@ flags:
   --print-config  print the resolved configuration and exit before any write
 
 env (see the header of this script or the README for the full story):
-  CLAUDE_RC_NAME CLAUDE_RC_TITLE CLAUDE_RC_DIR CLAUDE_RC_WAKE
+  CLAUDE_RC_NAME CLAUDE_RC_TITLE CLAUDE_RC_NO_TITLE CLAUDE_RC_DIR CLAUDE_RC_WAKE
   CLAUDE_RC_RESUME CLAUDE_RC_RESUME_WAKE CLAUDE_RC_DOORBELL
   CLAUDE_RC_WRAP   a command prefix the guard puts in front of claude, for example a
                    secret injector: hush run DISCORD_BOT_TOKEN=my-bot-token --
@@ -107,7 +108,7 @@ done
 # slot instead. A deliberately passed value either lives in the session env or
 # differs from the global one, and still wins.
 if [ -n "${TMUX:-}" ]; then
-  for _v in CLAUDE_RC_NAME CLAUDE_RC_TITLE CLAUDE_RC_DIR CLAUDE_RC_WAKE CLAUDE_RC_RESUME CLAUDE_RC_RESUME_WAKE CLAUDE_RC_DOORBELL CLAUDE_RC_SESSION_FILE CLAUDE_RC_WRAP CLAUDE_RC_ARGS; do
+  for _v in CLAUDE_RC_NAME CLAUDE_RC_TITLE CLAUDE_RC_NO_TITLE CLAUDE_RC_DIR CLAUDE_RC_WAKE CLAUDE_RC_RESUME CLAUDE_RC_RESUME_WAKE CLAUDE_RC_DOORBELL CLAUDE_RC_SESSION_FILE CLAUDE_RC_WRAP CLAUDE_RC_ARGS; do
     eval "_val=\${$_v:-}"
     [ -n "$_val" ] || continue
     tmux show-environment "$_v" >/dev/null 2>&1 && continue
@@ -121,6 +122,7 @@ fi
 
 NAME="${CLAUDE_RC_NAME:-claude}"
 TITLE="${CLAUDE_RC_TITLE:-$NAME}"
+NO_TITLE="${CLAUDE_RC_NO_TITLE:-0}"
 WORKDIR="${CLAUDE_RC_DIR:-$PWD}"
 WAKE="${CLAUDE_RC_WAKE:-}"
 RESUME="${CLAUDE_RC_RESUME:-}"
@@ -179,6 +181,7 @@ if [ -f "$PLIST" ]; then
   # cut of this shipped that way and inherited nothing).
   inherit() { plutil -extract "EnvironmentVariables.$1" raw "$PLIST" 2>/dev/null || true; }
   if [ -z "${CLAUDE_RC_TITLE:-}" ]; then v="$(inherit CLAUDE_RC_TITLE)"; [ -n "$v" ] && TITLE="$v"; fi
+  if [ -z "${CLAUDE_RC_NO_TITLE:-}" ]; then v="$(inherit CLAUDE_RC_NO_TITLE)"; [ -n "$v" ] && NO_TITLE="$v"; fi
   if [ -z "${CLAUDE_RC_WAKE:-}" ]; then v="$(inherit CLAUDE_RC_WAKE)"; [ -n "$v" ] && WAKE="$v"; fi
   if [ -z "${CLAUDE_RC_RESUME_WAKE:-}" ]; then v="$(inherit CLAUDE_RC_RESUME_WAKE)"; [ -n "$v" ] && RESUME_WAKE="$v"; fi
   if [ -z "${CLAUDE_RC_DOORBELL:-}" ]; then v="$(inherit CLAUDE_RC_DOORBELL)"; [ -n "$v" ] && DOORBELL="$v"; fi
@@ -199,8 +202,8 @@ SESSION_FILE="${CLAUDE_RC_SESSION_FILE:-${SF_INHERIT:-$HOME/.claude/rc-session-$
 # has real logic in it; this is its observable check, doctor-style. Nothing below the
 # exit has run: no pin, no plist, no guard, no session.
 case " $* " in *" --print-config "*)
-  printf 'NAME=%s\nTITLE=%s\nWORKDIR=%s\nWAKE=%s\nRESUME=%s\nRESUME_WAKE=%s\nDOORBELL=%s\nSESSION_FILE=%s\nWRAP=%s\nARGS=%s\n' \
-    "$NAME" "$TITLE" "$WORKDIR" "$WAKE" "$RESUME" "$RESUME_WAKE" "$DOORBELL" "$SESSION_FILE" "$WRAP" "$ARGS"
+  printf 'NAME=%s\nTITLE=%s\nNO_TITLE=%s\nWORKDIR=%s\nWAKE=%s\nRESUME=%s\nRESUME_WAKE=%s\nDOORBELL=%s\nSESSION_FILE=%s\nWRAP=%s\nARGS=%s\n' \
+    "$NAME" "$TITLE" "$NO_TITLE" "$WORKDIR" "$WAKE" "$RESUME" "$RESUME_WAKE" "$DOORBELL" "$SESSION_FILE" "$WRAP" "$ARGS"
   exit 0 ;;
 esac
 # --- PIN THE CALLER'S CONVERSATION (the whole promise of "waterbear yourself") ---
@@ -440,6 +443,7 @@ cat > "$GUARD.new" <<'GUARD_EOF'
 set -euo pipefail
 NAME="${CLAUDE_RC_NAME:-claude}"
 TITLE="${CLAUDE_RC_TITLE:-$NAME}"
+NO_TITLE="${CLAUDE_RC_NO_TITLE:-0}"
 WORKDIR="${CLAUDE_RC_DIR:-$HOME}"
 WAKE="${CLAUDE_RC_WAKE:-}"
 RESUME="${CLAUDE_RC_RESUME:-}"
@@ -448,8 +452,15 @@ SESSION_FILE="${CLAUDE_RC_SESSION_FILE:-$HOME/.claude/rc-session-$NAME}"
 DOORBELL="${CLAUDE_RC_DOORBELL:-}"   # optional: a signal file the GUARD watches; a new line => wake the session
 WRAP="${CLAUDE_RC_WRAP:-}"           # optional: a command prefix that runs claude (a secret injector: hush run VAR=name --)
 ARGS="${CLAUDE_RC_ARGS:-}"           # optional: extra flags appended to the claude command (a channel, a plugin dir)
-# the launch line: prefix, claude, its fixed flags, then the extras. one place, both branches below.
-launch() { printf '%s' "${WRAP:+$WRAP }claude --remote-control \"$TITLE\"$1${ARGS:+ $ARGS}"; }
+# With no title, put the flag last: its optional name would consume a following word.
+launch() {
+  local cmd="${WRAP:+$WRAP }claude" args="$1${ARGS:+ $ARGS}"
+  if [ "$NO_TITLE" = 1 ]; then
+    printf '%s' "$cmd$args --remote-control"
+  else
+    printf '%s' "$cmd --remote-control \"$TITLE\"$args"
+  fi
+}
 command -v tmux   >/dev/null 2>&1 || exit 78
 command -v claude >/dev/null 2>&1 || exit 78
 
@@ -583,7 +594,7 @@ if ! tmux has-session -t "$NAME" 2>/dev/null; then
     # re-runs SessionStart, and the capture hook rewrites the id file with the live session.
     mv -f "$SESSION_FILE" "$SESSION_FILE.consumed" 2>/dev/null || true
     tmux new-session -d -s "$NAME" \
-      -e "CLAUDE_RC_NAME=$NAME" -e "CLAUDE_RC_TITLE=$TITLE" -e "CLAUDE_RC_DIR=$WORKDIR" \
+      -e "CLAUDE_RC_NAME=$NAME" -e "CLAUDE_RC_TITLE=$TITLE" -e "CLAUDE_RC_NO_TITLE=$NO_TITLE" -e "CLAUDE_RC_DIR=$WORKDIR" \
       -e "CLAUDE_RC_WAKE=$WAKE" -e "CLAUDE_RC_RESUME=$RESUME" -e "CLAUDE_RC_RESUME_WAKE=$RESUME_WAKE" \
       -e "CLAUDE_RC_DOORBELL=$DOORBELL" \
       -e "CLAUDE_RC_SESSION_FILE=$SESSION_FILE" \
@@ -609,7 +620,7 @@ if ! tmux has-session -t "$NAME" 2>/dev/null; then
       echo "waterbear: check ${SESSION_FILE} and ${SESSION_FILE}.consumed" >&2
     fi
     tmux new-session -d -s "$NAME" \
-      -e "CLAUDE_RC_NAME=$NAME" -e "CLAUDE_RC_TITLE=$TITLE" -e "CLAUDE_RC_DIR=$WORKDIR" \
+      -e "CLAUDE_RC_NAME=$NAME" -e "CLAUDE_RC_TITLE=$TITLE" -e "CLAUDE_RC_NO_TITLE=$NO_TITLE" -e "CLAUDE_RC_DIR=$WORKDIR" \
       -e "CLAUDE_RC_WAKE=$WAKE" -e "CLAUDE_RC_RESUME=$RESUME" -e "CLAUDE_RC_RESUME_WAKE=$RESUME_WAKE" \
       -e "CLAUDE_RC_DOORBELL=$DOORBELL" \
       -e "CLAUDE_RC_SESSION_FILE=$SESSION_FILE" \
@@ -878,6 +889,7 @@ cat > "$PLIST" <<PLIST_EOF
     <key>PATH</key>           <string>${RC_PATH}</string>
     <key>CLAUDE_RC_NAME</key>        <string>${NAME}</string>
     <key>CLAUDE_RC_TITLE</key>       <string>${TITLE}</string>
+    <key>CLAUDE_RC_NO_TITLE</key>    <string>${NO_TITLE}</string>
     <key>CLAUDE_RC_DIR</key>         <string>${WORKDIR}</string>
     <key>CLAUDE_RC_WAKE</key>        <string>${WAKE}</string>
     <key>CLAUDE_RC_RESUME</key>      <string>${RESUME}</string>
@@ -1098,11 +1110,13 @@ echo
 # agent is the singleton rule broken in the UI. The emitted handoff RETIRES the
 # surface (the human learns which door is real); archiving stays optional cosmetics.
 if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && [ "${CLAUDE_CODE_ENTRYPOINT:-cli}" != "cli" ]; then
+  entry="\"$TITLE\""
+  if [ "$NO_TITLE" = 1 ]; then entry="remote-control"; fi
   cat <<FOSSIL_EOF
 
   THE HANDOFF (relay this to your human as your final message in this window):
   this conversation was born in the desktop app, so this window is now the RETIRED
-  surface of a durable agent. from here on, talk to the agent at its "${TITLE}"
+  surface of a durable agent. from here on, talk to the agent at its ${entry}
   entry, the one on your phone. this window will go stale and sink; leave it, that
   is normal and nothing needs archiving. (if the extra entry bothers you, archiving
   it is safe cosmetics: it removes a surface, never data.)
