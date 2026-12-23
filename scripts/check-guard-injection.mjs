@@ -14,6 +14,7 @@
 // this test asserts the guard's every `tmux new-session` invocation injects each of
 // those vars, and that the installer's plist-inherit block covers each one too
 // (except NAME, which selects the plist and cannot inherit from it).
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,4 +61,27 @@ for (const v of vars) {
   }
 }
 
+// Run the guard's setup and each launch expression, never tmux or claude.
+const setup = guard[1].match(/^([\s\S]*?)\ncommand -v tmux/);
+if (!setup) fail("cannot isolate guard setup");
+const calls = [...guard[1].matchAll(/-c "\$WORKDIR" "\$\((launch .*?)\)"\n    (NUDGE=.*)/g)];
+if (calls.length !== 2) fail("expected resume and fresh launch expressions");
+for (const [resume, options, expected] of [
+  [false, {}, 'claude --remote-control "Test Name"'],
+  [true, { NO_TITLE: "0", ARGS: "--verbose" }, 'claude --remote-control "Test Name" --resume abc --verbose'],
+  [false, { NO_TITLE: "1" }, "claude --remote-control"],
+  [true, { NO_TITLE: "1" }, "claude --resume abc --remote-control"],
+  [true, { NO_TITLE: "1", RESUME_WAKE: "hello there" }, "claude --resume abc --remote-control"],
+  [false, { NO_TITLE: "1", WAKE: "hello", ARGS: "word" }, "claude word --remote-control"],
+  [true, { NO_TITLE: "1", WRAP: "wrapper --", ARGS: "--plugin-dir example" }, "wrapper -- claude --resume abc --plugin-dir example --remote-control"],
+]) {
+  const [, call, nudge] = calls[resume ? 0 : 1];
+  const env = { PATH: process.env.PATH, CLAUDE_RC_TITLE: "Test Name", CLAUDE_RC_DIR: ".", CLAUDE_RC_SESSION_FILE: "unused" };
+  for (const [key, value] of Object.entries(options)) env["CLAUDE_RC_" + key] = value;
+  const script = [setup[1], "SID=abc", call, nudge, 'printf "|%s" "$NUDGE"'].join("\n");
+  const actual = execFileSync("bash", ["-c", script], { env, encoding: "utf8" });
+  const want = expected + "|" + (options[resume ? "RESUME_WAKE" : "WAKE"] || "");
+  if (actual !== want) fail(`expected ${want}, got ${actual}`);
+}
+if (!vars.includes("CLAUDE_RC_NO_TITLE") || !install.includes('<key>CLAUDE_RC_NO_TITLE</key>')) fail("missing title switch");
 console.log(`guard-injection ok: ${launches.length} launches inject all ${vars.length} identity vars, inherit covers ${vars.length - 1}`);
