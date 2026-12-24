@@ -70,8 +70,11 @@ bodies() { launchctl list 2>/dev/null | sed -n "s/.*com\.${USER_NAME}\.claude-rc
 pane_pid() { tmux list-panes -t "$1" -F '#{pane_pid}' 2>/dev/null | head -1; }
 # pane_current_command IS the version only because the native installer names the binary by
 # version (~/.local/share/claude/versions/2.1.257 runs as process name "2.1.257"). an npm or
-# brew install reports "node"/"claude" here and every body reads as DRIFT (tracked in #39).
+# brew install reports "node"/"claude" here, which says nothing about the version (#39). so
+# a name that is not version-shaped is never compared: --list prints the version as unknown
+# and does not call it drift, and bounce() confirms that body by its new pid alone.
 pane_ver() { tmux list-panes -t "$1" -F '#{pane_current_command}' 2>/dev/null | head -1; }
+is_ver() { case "$1" in [0-9]*.[0-9]*) return 0 ;; *) return 1 ;; esac; }
 
 # the composer rule and every keystroke that types text live in waterbear-pane (one copy,
 # one lock per body). "Press up to edit queued messages", the placeholder for an empty
@@ -145,7 +148,9 @@ if [ "$LIST" -eq 1 ]; then
     if ! tmux has-session -t "$b" 2>/dev/null; then state="no session"
     elif turn_in_flight "$b"; then state="turn in flight"
     elif ! composer_idle "$b"; then state="composer busy"; fi
-    flag=""; [ -n "$v" ] && [ "$v" != "$INSTALLED" ] && flag="  DRIFT"
+    flag=""
+    if [ -n "$v" ] && ! is_ver "$v"; then v=unknown; flag="  (non-native install, version not readable)"
+    elif [ -n "$v" ] && [ "$v" != "$INSTALLED" ]; then flag="  DRIFT"; fi
     rc_failed "$b" && flag="$flag  RC-FAILED"
     printf '  %-10s pid %-6s running %-10s %-18s %s%s\n' "$b" "${p:-?}" "${v:-?}" "${m:-?}" "$state" "$flag"
   done
@@ -168,9 +173,15 @@ launchctl list "com.${USER_NAME}.claude-rc.${NAME}" >/dev/null 2>&1 || {
 tmux has-session -t "$NAME" 2>/dev/null || {
   echo "waterbear-restart: guard is loaded but no tmux session '$NAME'; nothing to restart, the guard should be respawning it" >&2; exit 1; }
 
-bounce() { # kill the client, wait for a NEW pid on the INSTALLED version. returns 1 on timeout.
-  local old new ver i
-  old="$(pane_pid "$NAME")"
+# kill the client, wait for a NEW pid on the INSTALLED version. returns 1 on timeout.
+# a client that was not named by its version before the kill (#39) cannot show one after it
+# either: that body is confirmed by the new pid alone, and UP says the version is unknown.
+# a body that WAS named by its version is held to the installed one, as before, so the
+# shell tmux starts the client through is never taken for a non-native client.
+UP="on $INSTALLED"
+bounce() {
+  local old oldver new ver i
+  old="$(pane_pid "$NAME")"; oldver="$(pane_ver "$NAME")"
   [ "$DRY" -eq 1 ] && { echo "  would: write ~/.claude/rc-restart-${NAME}: ${WHY}"; echo "  would: kill $old (the client in tmux pane '$NAME'), then wait for the guard's respawn"; return 0; }
   # leave the trail BEFORE the kill: the body that comes back reads it in its wake (guard side),
   # and a kill that leaves no reason behind is indistinguishable from a crash to the one it hit.
@@ -186,12 +197,19 @@ bounce() { # kill the client, wait for a NEW pid on the INSTALLED version. retur
   while [ "$i" -lt 30 ]; do
     sleep 3; i=$((i+1))
     new="$(pane_pid "$NAME")"; ver="$(pane_ver "$NAME")"
-    if [ -n "$new" ] && [ "$new" != "$old" ] && [ "$ver" = "$INSTALLED" ]; then
-      echo "  back: pid $old -> $new, running $ver"
-      return 0
+    if [ -n "$new" ] && [ "$new" != "$old" ]; then
+      if [ "$ver" = "$INSTALLED" ]; then
+        echo "  back: pid $old -> $new, running $ver"
+        return 0
+      elif ! is_ver "$oldver" && [ -n "$ver" ] && ! is_ver "$ver"; then
+        UP="with its version unknown (non-native install, the client is not named by its version)"
+        echo "  back: pid $old -> $new, running version unknown (non-native install)"
+        return 0
+      fi
     fi
   done
-  echo "waterbear-restart: killed $old but no new pane on $INSTALLED after 90s. read the guard before reloading anything: launchctl print gui/$(id -u)/com.${USER_NAME}.claude-rc.${NAME}" >&2
+  if is_ver "$oldver"; then ver="on $INSTALLED"; else ver="pid"; fi
+  echo "waterbear-restart: killed $old but no new pane $ver after 90s. read the guard before reloading anything: launchctl print gui/$(id -u)/com.${USER_NAME}.claude-rc.${NAME}" >&2
   return 1
 }
 
@@ -209,6 +227,7 @@ if ! composer_idle "$NAME"; then
 fi
 
 was="$(pane_ver "$NAME")"
+[ -n "$was" ] && ! is_ver "$was" && was="unknown (non-native install)"
 if [ -z "$WHY" ]; then
   if [ "$RC_RESET" -eq 1 ]; then WHY="reset remote-control registration"; else WHY="roll onto installed binary ${INSTALLED:-?}"; fi
 fi
@@ -230,7 +249,7 @@ if rc_failed "$NAME"; then
   bounce || exit 1
   sleep 10
   if rc_failed "$NAME"; then
-    echo "waterbear-restart: '$NAME' is up on $INSTALLED but remote control failed twice. type /rc in that session, or read /tmp/com.${USER_NAME}.claude-rc.${NAME}.err" >&2
+    echo "waterbear-restart: '$NAME' is up $UP but remote control failed twice. type /rc in that session, or read /tmp/com.${USER_NAME}.claude-rc.${NAME}.err" >&2
     exit 4
   fi
 fi
@@ -244,4 +263,4 @@ if [ "$RC_RESET" -eq 1 ]; then
     exit 5
   fi
 fi
-echo "waterbear-restart: $NAME is up on $INSTALLED with remote control registered, resuming its conversation."
+echo "waterbear-restart: $NAME is up $UP with remote control registered, resuming its conversation."

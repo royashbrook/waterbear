@@ -14,6 +14,9 @@
 //   #48  --self on the body the caller is running inside: the caller's own turn is in
 //        flight by definition, so that check is skipped for it. a busy composer still
 //        refuses, and so does a turn in flight in any OTHER body.
+//   #39  a client that is not named by its version (npm, brew): --list says the version is
+//        unknown and does not call it drift, and a restart is confirmed by the new pid.
+//        a native body is still held to the installed version.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -153,6 +156,37 @@ exec "$1" 600
         r.status === 3 && /composer/.test(r.err) && !/must not happen/.test(trail("selfie")), r);
     }
 
+    // ---------------- #39: a client not named by its version ----------------
+    for (const n of Object.keys(bodies)) { real("kill-session", "-t", "=" + n); delete bodies[n]; }
+    await body("native", INSTALLED);
+    await body("stale", OLD);
+    await body("npm", "node", "idle", "node");
+    {
+      const r = await run(["--list"]);
+      const row = (n) => r.out.split("\n").find((l) => l.trim().startsWith(n + " ")) || "";
+      check("#39 --list: a native body on the installed version is not drift", row("native").includes("running " + INSTALLED) && !/DRIFT/.test(row("native")), r.out);
+      check("#39 --list: a native body on an older version is DRIFT", row("stale").includes("running " + OLD) && /DRIFT/.test(row("stale")), r.out);
+      check("#39 --list: a non-native body reads as version unknown, not as DRIFT",
+        /running unknown/.test(row("npm")) && !/DRIFT/.test(row("npm")) && /non-native/.test(row("npm")), r.out);
+    }
+    {
+      const before = pane("npm", "#{pane_pid}");
+      const r = await run(["npm"]);
+      const after = pane("npm", "#{pane_pid}");
+      check("#39 restart of a non-native body is confirmed by the new pid (0), and says the version is unknown",
+        r.status === 0 && after !== "" && after !== before && /unknown/.test(r.out) && !new RegExp("up on " + INSTALLED.replaceAll(".", "\\.")).test(r.out), { ...r, before, after });
+    }
+    {
+      const r = await run(["stale"]);
+      check("#39 restart of a native body still waits for the installed version (0, running " + INSTALLED + ")",
+        r.status === 0 && r.out.includes("running " + INSTALLED) && pane("stale", "#{pane_current_command}") === INSTALLED, r);
+    }
+    await body("stuck", OLD, "idle", OLD);
+    {
+      const r = await run(["stuck"]);
+      check("#39 a native body that comes back on the old version is still a failure (1)",
+        r.status === 1 && /no new pane on/.test(r.err), r);
+    }
   } finally {
     guarding = false;
     if (guardLoop) await guardLoop;
@@ -160,5 +194,5 @@ exec "$1" 600
     fs.rmSync(T, { recursive: true, force: true });
   }
   if (failures) { console.log("restart checks: " + failures + " failed"); process.exit(1); }
-  console.log("restart ok: --self passes its own turn");
+  console.log("restart ok: --self passes its own turn, a non-native client is version unknown and restarts on a new pid");
 }
