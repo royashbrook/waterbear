@@ -101,6 +101,7 @@ async function main() {
     // the stub tmux: every call goes to the private socket. its hooks, each a file:
     //   before-type / after-type  a person's keystrokes, sent just before / after the
     //                             machine's own literal text (one shot)
+    //   after-type-key            the same, one named key (C-j: a newline typed by a person)
     //   fail-enter                every Enter send fails without reaching the pane
     //   enter-plan                one line per Enter, used up in order: "eat" reports success
     //                             without sending (a picker took it), "fail" fails
@@ -126,6 +127,9 @@ fi
 "$real" -S "$T/s" "$@"; rc=$?
 if [ "$lit" = 1 ] && [ -s "$T/after-type" ]; then
   "$real" -S "$T/s" send-keys -t wbt -l "$(cat "$T/after-type")"; rm -f "$T/after-type"
+fi
+if [ "$lit" = 1 ] && [ -s "$T/after-type-key" ]; then
+  "$real" -S "$T/s" send-keys -t wbt "$(cat "$T/after-type-key")"; rm -f "$T/after-type-key"
 fi
 if [ "$lit" = 1 ] && [ -e "$T/switch-after-type" ]; then : > "$T/typed"; fi
 if [ "\${1:-}" = capture-pane ] && [ -e "$T/typed" ]; then "$real" -S "$T/s" select-window -t wbt:1; fi
@@ -173,7 +177,7 @@ exec /bin/sleep "$@"
     const reset = async () => {
       real("select-window", "-t", "wbt:0");
       key("C-u"); real("send-keys", "-t", "wbt:1", "C-u");
-      for (const f of [out, out1, calls, enters, ...["before-type", "after-type", "fail-enter", "enter-plan", "switch-after-type", "typed", "fast-tick"].map((h) => T + "/" + h)]) fs.rmSync(f, { force: true });
+      for (const f of [out, out1, calls, enters, ...["before-type", "after-type", "after-type-key", "fail-enter", "enter-plan", "switch-after-type", "typed", "fast-tick"].map((h) => T + "/" + h)]) fs.rmSync(f, { force: true });
       fs.rmSync(locks, { recursive: true, force: true });
       await waitFor(() => box() === "❯");
     };
@@ -406,8 +410,47 @@ exec /bin/sleep "$@"
       human(long); await waitFor(() => (box() || "").includes("word39"));
       const r = runPane(["wbt", long]);
       const typedAgain = !fs.existsSync(calls) || fs.readFileSync(calls, "utf8").includes(" -l ");
-      check("exact: a long ring left typed and wrapped by the client is still ours; one Enter, not typed again",
-        r.status === 0 && count(enters) === 1 && !typedAgain && JSON.stringify(submitted()) === JSON.stringify([long]), { status: r.status, enters: count(enters), typedAgain, got: submitted() });
+      check("retry: a ring found already typed across several rows cannot be proven ours; exit 1, no Enter, not typed again",
+        r.status === 1 && count(enters) === 0 && !typedAgain && submitted().length === 0, { status: r.status, enters: count(enters), typedAgain, got: submitted() });
+    }
+    await reset();
+    {
+      const first = "check " + "x".repeat(58);
+      human(first); key("C-j"); human("again");
+      const r = runPane(["wbt", first + " again"]);
+      check("retry: a person's two-row draft whose rows spell our one-line text is theirs; exit 1, no Enter",
+        r.status === 1 && count(enters) === 0 && submitted().length === 0, { status: r.status, got: submitted(), box: box() });
+    }
+    await reset();
+    {
+      fs.writeFileSync(T + "/after-type-key", "C-j");
+      const r = runPane(["wbt", "machine text"]);
+      check("second look: a newline typed after the machine text adds a row; exit 4, no Enter",
+        r.status === 4 && count(enters) === 0 && submitted().length === 0, { status: r.status, got: submitted(), box: box() });
+    }
+    await reset();
+    {
+      key("C-j"); await sleep(200);
+      const state = runPane(["--state", "wbt"]).status;
+      const r = runPane(["wbt", "machine text"]);
+      check("a composer holding only a typed newline is not empty; exit 1, nothing typed",
+        state === 1 && r.status === 1 && submitted().length === 0 && !(box() || "").includes("machine"), { state, status: r.status, box: box() });
+    }
+
+    // ---------------- a │ somebody typed is content ----------------
+    await reset();
+    {
+      human("[doorbell] notice│");
+      const r = runPane(["wbt", "[doorbell] notice"]);
+      check("bar: a │ already in the box is content, so the box is not ours; exit 1, no Enter",
+        r.status === 1 && count(enters) === 0 && submitted().length === 0, { status: r.status, got: submitted(), box: box() });
+    }
+    await reset();
+    {
+      fs.writeFileSync(T + "/after-type", "│");
+      const r = runPane(["wbt", "[doorbell] notice"]);
+      check("bar: a │ typed after the machine text is seen by the second look; exit 4, no Enter",
+        r.status === 4 && count(enters) === 0 && submitted().length === 0 && box() === "❯ [doorbell] notice│", { status: r.status, got: submitted(), box: box() });
     }
 
     // ---------------- --twice reports what happened ----------------

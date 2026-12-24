@@ -41,14 +41,34 @@ for (const [label, input, expected] of [
   ["other gray text is not a placeholder", boxed("❯" + nb + "\x1b[38;5;245mdraft\x1b[39m"), busy],
   ["rule drawn in gray", boxed("❯" + nb, grayRule), empty],
   ["rule drawn in gray, draft", boxed("❯ draft", grayRule), busy],
-  ["side borders", ["╭" + rule + "╮", "│ >" + nb + "        │", "╰" + rule + "╯"].join("\n"), empty],
-  ["side borders, draft", ["╭" + rule + "╮", "│ > draft   │", "╰" + rule + "╯"].join("\n"), busy],
+  // the composer has no side borders, so a │ is something a person typed
+  ["a bar after the draft", boxed("❯ draft│"), busy],
+  ["a bar alone", boxed("❯ │"), busy],
+  ["a bar at the start of a second row", boxed("❯ draft\n│"), busy],
+  ["a box with corners and sides is not the composer", ["╭" + rule + "╮", "│ >" + nb + "        │", "╰" + rule + "╯"].join("\n"), missing],
+  // SGR parameters are parsed: 2 is faint only as its own parameter, never as an
+  // argument of 38 / 48 / 58. coloured text is real input.
+  ["faint alone", boxed("❯ \x1b[2mdraft\x1b[0m"), empty],
+  ["faint with bold", boxed("❯ \x1b[1;2mdraft\x1b[0m"), empty],
+  ["faint switched off again", boxed("❯ \x1b[2m\x1b[22mdraft\x1b[0m"), busy],
+  // tmux writes a style only where it changes, so it carries over from the line above
+  ["rule colour reset on the composer line", ["\x1b[38;5;245m" + rule, "\x1b[39m❯" + nb, "\x1b[38;5;245m" + rule].join("\n"), empty],
+  ["rule colour reset, then a draft", ["\x1b[38;5;245m" + rule, "\x1b[39m❯ draft", "\x1b[38;5;245m" + rule].join("\n"), busy],
+  ["faint carried onto a second row", boxed("❯" + nb + "\x1b[2m\n  ghost\x1b[0m"), busy],
+  ["truecolor with a 2 in it", boxed("❯ \x1b[38;2;255;128;64mdraft\x1b[0m"), busy],
+  ["palette colour 2", boxed("❯ \x1b[38;5;2mdraft\x1b[0m"), busy],
+  ["background truecolor", boxed("❯ \x1b[48;2;80;90;100mdraft\x1b[0m"), busy],
+  ["underline colour 2", boxed("❯ \x1b[58;5;2mdraft\x1b[0m"), busy],
+  ["truecolor gray is not faint", boxed("❯ \x1b[38;2;2;2;2mdraft\x1b[0m"), busy],
+  ["placeholder words in a colour that is not gray", boxed('❯' + nb + '\x1b[38;5;129mTry "check later"\x1b[39m'), busy],
+  ["placeholder words in truecolor orange", boxed('❯' + nb + '\x1b[38;2;255;128;64mTry "check later"\x1b[39m'), busy],
+  ["placeholder words on a coloured background only", boxed('❯' + nb + '\x1b[48;5;240mTry "check later"\x1b[49m'), busy],
   // every line in the box counts, not only the last one that starts with the mark
   ["draft ends in a bare >", boxed("❯ a quote\n  >"), busy],
   ["draft ends in a bare prompt mark", boxed("❯ text\n❯" + nb), busy],
   ["blank first line, text on the second", boxed("❯" + nb + "\n  second line"), busy],
   ["text, then blank lines", boxed("❯ text\n\n"), busy],
-  ["only blank lines", boxed("❯" + nb + "\n  \n"), empty],
+  ["a typed newline and nothing else", boxed("❯" + nb + "\n  "), busy],
   ["a placeholder is one line, not the first of several", boxed('❯ Try "this"\n  and more'), busy],
   ["menu row in the box", boxed("❯ 1. Yes\n  2. No"), missing],
   ["box without the prompt mark", boxed("Do you want to proceed?"), missing],
@@ -66,7 +86,7 @@ for (const [label, input, expected] of [
 // and a writer that types text on its own is a writer outside the lock.
 const scripts = readdirSync(dir).filter((f) => !f.startsWith("check-"));
 const holding = (needle) => scripts.filter((f) => readFileSync(new URL(f, dir), "utf8").includes(needle));
-for (const needle of ["gsub(nb", "-v nb=", "38;5;240m", "(>|❯)", "capture-pane -pe"]) {
+for (const needle of ["gsub(nb", "-v nb=", "p240", "(>|❯)", "capture-pane -pe"]) {
   const found = holding(needle);
   if (found.length !== 1 || found[0] !== "waterbear-pane") {
     console.error("the composer rule must live in waterbear-pane only;", JSON.stringify(needle), "found in", found);

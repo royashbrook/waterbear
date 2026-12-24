@@ -32,8 +32,9 @@
 # A previous attempt that was typed but never submitted (the writer was stopped before
 # Enter, or the Enter send failed) leaves exactly our text in the composer. step 3 knows
 # it: the same text is not typed twice, it goes straight to the Enter. That path is the
-# strict one: a line break in the box must look like the client's own wrapping, or the
-# box is somebody else's text.
+# strict one: the box must be a single row equal to our text. a ring long enough to be
+# wrapped that was left typed is NOT picked up again (exit 1, and the guard logs that it
+# is deferring): it cannot be told from a person's draft with a newline in it.
 #
 # WHAT DELIBERATELY DOES NOT COME THROUGH HERE, and why. This helper types TEXT into a
 # COMPOSER. Keys sent to something that is not a composer stay with their callers:
@@ -160,29 +161,67 @@ nbsp="$(printf '\302\240')"; esc="$(printf '\033')"
 # nothing else, so a draft whose last line was a bare ">" or whose first line was blank
 # read as an empty composer, and got typed into.)
 #
-# keep escapes (-e) to tell a suggestion from typed input (#25). drop only the suggestion
-# span: faint (SGR 2) or gray (palette 240 in 2.1.352). a typed prefix is still text.
+# keep escapes (-e) to tell ghost text from typed input (#25). The styling is PARSED, not
+# pattern-matched: tmux writes an SGR sequence only where the style changes, so the state
+# is carried from sequence to sequence and across lines. Text is dropped as ghost text in
+# exactly three cases, and in every other case it is something a person typed:
+#   - it is drawn FAINT: a 2 that is its own SGR parameter. the 2 inside 38;2;R;G;B,
+#     38;5;2 and the same forms of 48 and 58 is a colour argument, not faint.
+#   - its foreground is palette gray 240, the suggestion colour in 2.1.352, and it does
+#     not begin with the prompt mark (mid-turn the mark itself is drawn in that gray).
+#   - it is one of the two placeholder lines AND its foreground is a gray: palette
+#     232-255, palette 8, bright black (90), or truecolor with R = G = B. the words in
+#     the default colour, or in any colour that is not a gray, are a draft.
+# A "│" is content: the composer has no side borders. A box drawn with corners is not it.
+# A box with more than one row is never empty: the second row is a newline someone typed.
 read_box() {
+  local rc
   BOX=''
   bounded_out "$TMUX_SECS" tmux capture-pane -pe -t "$TARGET"
   case $? in 0) ;; 124) return 124 ;; *) return 5 ;; esac
   BOX=$(printf '%s\n' "$BOUNDED_OUT" | awk -v nb="$nbsp" -v esc="$esc" '
+    function sgr(seq,   a, n, i, v) {
+      n = split(seq, a, ";")
+      if (n == 0) { faint = 0; fg = ""; return }
+      for (i = 1; i <= n; i++) {
+        v = a[i] + 0
+        if (v == 0) { faint = 0; fg = "" }
+        else if (v == 2) faint = 1
+        else if (v == 22) faint = 0
+        else if (v == 39) fg = ""
+        else if ((v >= 30 && v <= 37) || (v >= 90 && v <= 97)) fg = "b" v
+        else if (v == 38 || v == 48 || v == 58) {
+          if (a[i + 1] + 0 == 5) { if (v == 38) fg = "p" (a[i + 2] + 0); i += 2 }
+          else if (a[i + 1] + 0 == 2) { if (v == 38) fg = (a[i + 2] == a[i + 3] && a[i + 3] == a[i + 4]) ? "gray" : "rgb"; i += 4 }
+        }
+      }
+    }
+    function isgray(   n) {
+      if (fg == "gray" || fg == "b90" || fg == "p8") return 1
+      if (fg ~ /^p/) { n = substr(fg, 2) + 0; return (n >= 232 && n <= 255) }
+      return 0
+    }
+    function keep(t) {
+      if (t == "" || faint) return ""
+      if (fg == "p240" && t ~ /[^ ]/ && t !~ /^ *(>|❯)/) return ""
+      if (isgray() && (t ~ /^ *Try "/ || t ~ /^ *Press up to edit queued messages *$/)) return ""
+      return t
+    }
+    # the line with its ghost text and every escape sequence removed
+    function clean(s,   out) {
+      out = ""
+      while (match(s, esc "\\[[0-9;]*[A-Za-z]")) {
+        out = out keep(substr(s, 1, RSTART - 1))
+        if (substr(s, RSTART + RLENGTH - 1, 1) == "m") sgr(substr(s, RSTART + 2, RLENGTH - 3))
+        s = substr(s, RSTART + RLENGTH)
+      }
+      return out keep(s)
+    }
     { gsub(nb, " ") }
     # a rule line is an edge of the box in whatever colour it is drawn: test it bare
-    { p = $0; gsub(esc "\\[[0-9;]*[A-Za-z]", "", p) }
-    p ~ /^[[:space:]]*(╭|╰)?───/ { top = bot; bot = NR; next }
-    # a faint span (2 anywhere in the SGR params) and the text it styles: ghost, drop
-    { gsub(esc "\\[([0-9]+;)*2(;[0-9]+)*m[^" esc "]*", "") }
-    # mid-turn the prompt itself is gray. keep it and any text after it.
-    { gsub(esc "\\[38;5;240m *[^ " esc "❯>][^" esc "]*", "") }
-    # a placeholder is ghost text too, and it is proven by its colour, not by its words:
-    # only a span drawn in a set foreground colour is dropped. the same words in the
-    # default colour are something a person typed. "Press up to edit queued messages" is
-    # the 2.1.257+ one for an empty composer with queued input behind it (#35).
-    { gsub(esc "\\[([0-9]+;)*38;[0-9;]*m *(Try \"|Press up to edit queued messages)[^" esc "]*", "") }
-    # every remaining escape sequence: styling, not content
-    { gsub(esc "\\[[0-9;]*[A-Za-z]", "") }
-    { sub(/^[[:space:]]*│/, ""); sub(/│[[:space:]]*$/, ""); sub(/[[:space:]]+$/, ""); c[NR] = $0 }
+    { p = $0; gsub(esc "\\[[0-9;]*[A-Za-z]", "", p); t = clean($0) }
+    p ~ /^[[:space:]]*───/ { top = bot; bot = NR; next }
+    { sub(/[[:space:]]+$/, "", t); c[NR] = t }
     END {
       if (!top || bot - top < 2) exit 2
       l = c[top + 1]
@@ -191,38 +230,42 @@ read_box() {
       if (l ~ /^[[:space:]]*(>|❯)[[:space:]]+[0-9]+\./) exit 2
       sub(/^[[:space:]]*(>|❯)[[:space:]]*/, "", l)
       c[top + 1] = l
+      busy = (bot - top > 2)
       for (i = top + 1; i < bot; i++) { if (c[i] ~ /[^[:space:]]/) busy = 1; print c[i] }
-      exit busy + 0
+      printf "."      # keeps blank rows at the end from being lost in $(...)
+      exit busy
     }')
+  rc=$?
+  BOX="${BOX%.}"; BOX="${BOX%$'\n'}"
+  return $rc
 }
 
-# Does $BOX hold exactly $TEXT? Interior spaces count: "/r c" is not "/rc". The only thing
-# forgiven is what the client does to a long line by itself: it breaks the line, and it
-# indents the lines that follow. So the text is matched line by line, and whitespace is
-# skipped only where the box has a line break. Whitespace at the very start and end of
-# the text cannot be seen in a capture and is not compared.
+# Does $BOX hold exactly $TEXT? Every character counts, interior spaces included: "/r c"
+# is not "/rc". Spaces at the very start and end of the text are not compared, because a
+# capture cannot show them.
 #
-# $1 = strict, for a box we did not just type into ourselves. There a line break must
-# also LOOK like wrapping: the next line's first word would not have fit on the line
-# above (within a margin, the client may keep a few columns free). A short line followed
-# by another is a newline somebody typed, and that box is not ours.
-WIDTH=80
+# $1 = strict, the look BEFORE typing, at a box somebody else may have filled. Nothing is
+# forgiven: the box must be ONE row and equal the text. A text found across several rows
+# may be ours, wrapped, or a person's draft with a newline in it, and telling them apart
+# takes knowing how the client wraps, which this script does not. It is refused.
+#
+# without $1, the look AFTER typing. We saw this box empty, under the lock, and typed the
+# text ourselves, so a row break INSIDE the text is the client wrapping it: at a break,
+# and only there, any spaces are skipped (the break itself, and the indent of the next
+# row). A key pressed by someone else lands at the cursor, which is after our text: it
+# shows as an extra character or an extra row, and neither matches. An empty row never
+# matches.
 box_is_ours() {
-  local strict="${1:-}" rest line word first=1 prev=0
+  local strict="${1:-}" rest line first=1
   rest="$(printf '%s' "$TEXT" | sed "s/$nbsp/ /g")"
   rest="${rest#"${rest%%[! ]*}"}"
+  if [ -n "$strict" ]; then case "$BOX" in *$'\n'*) return 1 ;; esac; fi
   while IFS= read -r line; do
     line="${line#"${line%%[! ]*}"}"; line="${line%"${line##*[! ]}"}"
-    [ -n "$line" ] || return 1                 # wrapping does not make an empty line
-    if [ "$first" -eq 0 ]; then
-      if [ -n "$strict" ]; then
-        word="${line%% *}"
-        [ $(( prev + 1 + ${#word} )) -gt $(( WIDTH - 12 )) ] || return 1
-      fi
-      rest="${rest#"${rest%%[! ]*}"}"
-    fi
+    [ -n "$line" ] || return 1
+    [ "$first" -eq 1 ] || rest="${rest#"${rest%%[! ]*}"}"
     case "$rest" in "$line"*) rest="${rest#"$line"}" ;; *) return 1 ;; esac
-    prev=${#line}; first=0
+    first=0
   done <<EOF
 $BOX
 EOF
@@ -278,17 +321,16 @@ lock_drop() {
 trap lock_drop EXIT
 trap 'exit 130' INT TERM
 
-# PIN THE PANE. Asked once: the pane id, its width, and the session it belongs to. From
+# PIN THE PANE. Asked once: the pane id and the session it belongs to. From
 # here on every look and every key names the pane id, so a window switch in the session
 # cannot move the Enter to a pane we never looked at. The lock stays named for the
 # SESSION: a body is one session, the guard and every other writer name it that way, and
 # it keeps two writers apart even when they were handed different panes of one body.
-bounded_out "$TMUX_SECS" tmux display-message -p -t "$TARGET" '#{pane_id} #{pane_width} #{session_name}'
+bounded_out "$TMUX_SECS" tmux display-message -p -t "$TARGET" '#{pane_id} #{session_name}'
 case $? in 0) ;; 124) say "tmux did not answer"; exit 124 ;; *) say "no tmux target '$TARGET'"; exit 5 ;; esac
-PANE_ID="${BOUNDED_OUT%% *}"; rest="${BOUNDED_OUT#* }"
+PANE_ID="${BOUNDED_OUT%% *}"
 case "$PANE_ID" in %[0-9]*) ;; *) say "no tmux target '$TARGET'"; exit 5 ;; esac
-case "${rest%% *}" in ''|*[!0-9]*) ;; *) WIDTH="${rest%% *}" ;; esac
-SESSION="$(printf '%s' "${rest#* }" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
+SESSION="$(printf '%s' "${BOUNDED_OUT#* }" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
 [ -n "$SESSION" ] || { say "no tmux target '$TARGET'"; exit 5; }
 TARGET="$PANE_ID"
 
