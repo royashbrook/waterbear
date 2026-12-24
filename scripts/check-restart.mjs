@@ -67,8 +67,9 @@ while read -r n; do [ "$2" = "com.${user}.claude-rc.$n" ] && exit 0; done < '${T
 exit 1
 `, { mode: 0o755 });
     fs.writeFileSync(bin + "/claude", `#!/bin/sh\necho '${INSTALLED} (Claude Code)'\n`, { mode: 0o755 });
-    // the script waits in whole seconds (3s polls for 90s, 10s before the rc look): make them short
-    fs.writeFileSync(bin + "/sleep", "#!/bin/sh\nexec /bin/sleep 0.1\n", { mode: 0o755 });
+    // the script waits in whole seconds (3s polls for 90s, 10s to settle before the rc look):
+    // make them short, and keep the settle wait the long one so a client can die inside it
+    fs.writeFileSync(bin + "/sleep", "#!/bin/sh\n[ \"$1\" = 10 ] && exec /bin/sleep 1.5\nexec /bin/sleep 0.05\n", { mode: 0o755 });
     // a client's process name is the name of the file it was started from. a copy, not a
     // link: through a link tmux reports the name of the file the link points at. macOS kills
     // a copied system binary until the copy is signed again, so each one gets an ad-hoc signature.
@@ -77,25 +78,30 @@ exit 1
       spawnSync("/usr/bin/codesign", ["-f", "-s", "-", ver + "/" + n], { encoding: "utf8" });
       if (spawnSync(ver + "/" + n, ["0"]).status !== 0) throw new Error("cannot make a runnable client named " + n);
     }
-    // the fake client: $1 = the file to become, $2 = busy | draft | idle
+    fs.symlinkSync("/bin/sleep", ver + "/sleep");   // something that is not a client at all
+    // the fake client: $1 = the file to become, $2 = what is on screen, $3 = seconds it lives
+    //   busy   a turn in flight        draft  text in the composer      idle  an empty composer
+    //   rc     idle, with the line a registered remote control prints   bare  no client screen
     fs.writeFileSync(T + "/client.sh", `#!/bin/sh
+[ "$2" = bare ] && exec "$1" "$3"
+[ "$2" = rc ] && printf "remote-control is active  https://claude.ai/code/session_wbtest01\\n\\n"
 [ "$2" = busy ] && printf '* Working... (12s - esc to interrupt)\\n\\n'
 printf -- '────────────────────────────────────────\\n'
 if [ "$2" = draft ]; then printf '❯ half a thought\\n'; else printf '❯ \\n'; fi
 printf -- '────────────────────────────────────────\\n  ? for shortcuts'
-exec "$1" 600
+exec "$1" "$3"
 `, { mode: 0o755 });
 
     // a body: what it runs now, and what the guard brings it back as
     const bodies = {};
     const start = (name) => real("new-session", "-d", "-s", name, "-x", "80", "-y", "24",
-      `/bin/sh '${T}/client.sh' '${ver}/${bodies[name].next}' '${bodies[name].screen}'`);
+      `/bin/sh '${T}/client.sh' '${ver}/${bodies[name].next}' '${bodies[name].screen}' '${bodies[name].life}'`);
     const alive = (name) => real("has-session", "-t", "=" + name).status === 0;
-    const body = async (name, runs, screen = "idle", next = INSTALLED) => {
-      bodies[name] = { next: runs, screen };
+    const body = async (name, runs, screen = "idle", next = INSTALLED, nextScreen = "idle", nextLife = 600) => {
+      bodies[name] = { next: runs, screen, life: 600 };
       if (alive(name)) real("kill-session", "-t", "=" + name);
       start(name);
-      bodies[name] = { next, screen: "idle" };
+      bodies[name] = { next, screen: nextScreen, life: nextLife };
       fs.writeFileSync(T + "/jobs", Object.keys(bodies).join("\n") + "\n");
       for (let i = 0; i < 100 && !real("capture-pane", "-p", "-t", name).stdout.includes("for shortcuts"); i++) await sleep(50);
     };
@@ -112,10 +118,13 @@ exec "$1" 600
     })();
 
     // run the real script. `from` = the body the caller is sitting in, as tmux tells a shell
-    // inside a pane: TMUX is set and TMUX_PANE names the pane.
+    // inside a pane: TMUX is set and TMUX_PANE names the pane. { pane } instead of a name
+    // sets TMUX_PANE to exactly that, or leaves it out when it is null.
     const run = (args, from) => new Promise((resolve) => {
       const env = { PATH: bin + ":/usr/bin:/bin", HOME: home, TMPDIR: T };
-      if (from) { env.TMUX = T + "/not-the-socket,1,0"; env.TMUX_PANE = pane(from, "#{pane_id}"); }
+      if (from) env.TMUX = T + "/not-the-socket,1,0";
+      if (typeof from === "string") env.TMUX_PANE = pane(from, "#{pane_id}");
+      else if (from && from.pane) env.TMUX_PANE = from.pane;
       // not spawnSync: the fake guard above has to keep running while the script waits for it
       import("node:child_process").then(({ spawn }) => {
         const c = spawn("bash", [restart, ...args], { env });
@@ -141,6 +150,34 @@ exec "$1" 600
       const r = await run(["other", "--self"]);
       check("#48 --self from outside tmux does not excuse a turn in flight either (3, no kill)",
         r.status === 3 && /turn in flight/.test(r.err) && trail("other") === "", r);
+    }
+    {
+      // TMUX says "inside tmux" but nothing says which pane: tmux would answer with whatever
+      // session it likes best, and that is not knowing. both bodies are tried so the answer
+      // cannot depend on which one tmux picks.
+      const rs = [await run(["other", "--self", "--dry-run"], { pane: null }), await run(["selfie", "--self", "--dry-run"], { pane: null })];
+      check("#48 --self with TMUX set and no TMUX_PANE is refused (2): the caller's pane is not known, nothing is planned",
+        rs.every((r) => r.status === 2 && /TMUX_PANE/.test(r.err) && !/would: kill/.test(r.out)), rs);
+    }
+    {
+      real("split-window", "-d", "-t", "selfie", "sleep 600");
+      const [client, mine] = pane("selfie", "#{pane_id}").split("\n");
+      const r = await run(["selfie", "--self", "--dry-run"], { pane: mine });
+      real("kill-pane", "-t", mine);
+      check("#48 --self from a second pane of the session is refused (2): the pane that would be killed is not the caller's",
+        client && mine && r.status === 2 && /more than one pane/.test(r.err) && !/would: kill/.test(r.out), r);
+    }
+    {
+      real("new-window", "-d", "-t", "selfie:", "sleep 600");
+      const client = pane("selfie", "#{pane_id}").split("\n")[0];
+      const r = await run(["selfie", "--self", "--dry-run"], { pane: client });
+      real("kill-window", "-t", "selfie:1");
+      check("#48 --self in a session with a second window is refused (2), even from the client's own pane",
+        r.status === 2 && /more than one pane/.test(r.err) && !/would: kill/.test(r.out), r);
+    }
+    {
+      const r = await run(["selfie", "--self", "--dry-run"], { pane: "%999" });
+      check("#48 --self with a TMUX_PANE that names no pane is refused (2)", r.status === 2 && !/would: kill/.test(r.out), r);
     }
     {
       const before = pane("selfie", "#{pane_pid}");

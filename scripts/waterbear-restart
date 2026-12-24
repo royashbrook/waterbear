@@ -50,6 +50,8 @@ usage: waterbear-restart <name> [--rc] [--why "…"] [--self] [--dry-run]
   --self     allow restarting the body you are running inside (this shell dies mid-command;
              the guard resumes the conversation, your current turn does not survive). the
              in-flight check is skipped for that body only: the turn in flight is yours.
+             which body is yours is read from TMUX_PANE, and the session must be one window
+             with one pane; anything else is refused, nothing is killed.
   --why "…"  the reason, left for the body. every restart writes one line to
              ~/.claude/rc-restart-<name> (who, when, why) and the guard prefixes it to the wake,
              so the resumed body knows it was restarted on purpose instead of hunting a crash.
@@ -158,13 +160,38 @@ if [ "$LIST" -eq 1 ]; then
 fi
 
 # refuse self unless deliberate: killing your own client ends this shell and the turn it is in.
+#
+# WHICH body is "the one you are inside" is answered by TMUX_PANE and nothing else: tmux
+# sets it in every pane, and asked about that exact pane it names one session. asked with no
+# pane, tmux answers with whichever session it likes best, which is a guess. the guess is
+# still good enough to REFUSE on (no --self), and is never enough to let --self through.
+# --self then needs the session to be one window with one pane, the caller's: the kill
+# takes the session's first pane and the screen checks read its active one, so with a
+# second pane or window nothing says the pane killed is the one the caller sits in.
 IS_SELF=0
 if [ -n "${TMUX:-}" ]; then
-  MY_SESSION="$(tmux display -p '#{session_name}' 2>/dev/null || echo '')"
-  [ "$MY_SESSION" = "$NAME" ] && IS_SELF=1
-  if [ "$IS_SELF" -eq 1 ] && [ "$FORCE_SELF" -ne 1 ]; then
-    echo "refusing: '$NAME' is the session you are running inside. pass --self if you mean it." >&2
+  if [ -n "${TMUX_PANE:-}" ]; then
+    MY_SESSION="$(tmux display -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null || echo '')"
+  else
+    MY_SESSION="$(tmux display -p '#{session_name}' 2>/dev/null || echo '')"
+  fi
+  if [ "$FORCE_SELF" -ne 1 ]; then
+    if [ "$MY_SESSION" = "$NAME" ]; then
+      echo "refusing: '$NAME' is the session you are running inside. pass --self if you mean it." >&2
+      exit 2
+    fi
+  elif [ -z "${TMUX_PANE:-}" ]; then
+    echo "refusing: --self inside tmux needs TMUX_PANE to say which pane you are in, and it is not set. nothing was killed." >&2
     exit 2
+  elif [ -z "$MY_SESSION" ]; then
+    echo "refusing: --self, but TMUX_PANE ($TMUX_PANE) names no pane tmux knows. nothing was killed." >&2
+    exit 2
+  elif [ "$MY_SESSION" = "$NAME" ]; then
+    if [ "$(tmux list-panes -s -t "$NAME" -F '#{pane_id}' 2>/dev/null)" != "$TMUX_PANE" ]; then
+      echo "refusing: --self, but session '$NAME' has more than one pane or window, so the pane that would be killed may not be the one you are in ($TMUX_PANE). close the extra panes, or restart it from outside. nothing was killed." >&2
+      exit 2
+    fi
+    IS_SELF=1
   fi
 fi
 
