@@ -9,26 +9,48 @@
 # type into the same pane, and so can any outside script. Each used to look at the pane on
 # its own and then type blind, so two of them could land on one line and Enter submitted the
 # glued result, and a person who started typing after the look had their half-written
-# message submitted with machine text stapled on. Everything that types goes through here:
+# message submitted with machine text stapled on. Text typed into a composer goes through here:
 #
 #   1. a per-body LOCK, held across the whole look / type / look again / Enter sequence.
-#   2. look: the composer must be on screen and every line inside it blank. otherwise
+#   2. the PANE IS PINNED: the target is resolved to its pane id once, and every later
+#      look and keystroke names that pane. a session name alone means "whatever window
+#      is active right now", and the active window can change between two calls.
+#   3. look: the composer must be on screen and every line inside it blank. otherwise
 #      nothing is typed.
-#   3. the text is stripped to one line with no control bytes before it is typed.
-#   4. look again after typing: Enter is pressed only if the composer holds exactly our
-#      text. anything else means someone typed in between. nothing is submitted, nothing
-#      is cleared, their draft is theirs to deal with.
-#   5. exit 0 only when Enter was sent and tmux reported success. a caller that counts
+#   4. the text is stripped to one line with no control bytes before it is typed.
+#   5. look again after typing: Enter is pressed only if the composer holds exactly our
+#      text, interior spaces included. anything else means someone typed in between.
+#      nothing is submitted, nothing is cleared, their draft is theirs to deal with.
+#   6. exit 0 only when Enter was sent and tmux reported success. a caller that counts
 #      deliveries (the guard's doorbell offset) advances on 0 and on nothing else.
 #
+# WHAT IS STILL OPEN. The box is checked twice, not held. A keystroke that lands in the
+# same pane in the few milliseconds between the second look and the Enter is submitted
+# with our text, and whitespace typed at the very end of our text cannot be seen at all.
+# The lock only stops writers that use this helper.
+#
 # A previous attempt that was typed but never submitted (the writer was stopped before
-# Enter, or the Enter send failed) leaves exactly our text in the composer. step 2 knows
-# it: the same text is not typed twice, it goes straight to the Enter.
+# Enter, or the Enter send failed) leaves exactly our text in the composer. step 3 knows
+# it: the same text is not typed twice, it goes straight to the Enter. That path is the
+# strict one: a line break in the box must look like the client's own wrapping, or the
+# box is somebody else's text.
+#
+# WHAT DELIBERATELY DOES NOT COME THROUGH HERE, and why. This helper types TEXT into a
+# COMPOSER. Keys sent to something that is not a composer stay with their callers:
+#   - the guard's first-launch wake (Enter, the wake text, Enter, Enter): it runs once,
+#     before any doorbell, on a session nobody else is typing into yet, and it submits
+#     queued input on purpose, which this helper would refuse to do.
+#   - the guard's Enter on "Resume from summary": a menu choice, not composer text.
+#   - waterbear-restart's /rc menu keys (Up Up Enter, Escape): menu navigation. the
+#     "/rc" text that opens the menu does come through here.
+#   - waterbear-selfcmd --keys: named keys for a modal, sent deliberately.
+# --force is for a person who has looked at the screen. nothing calls it on its own.
 #
 # exits: 0 submitted (--state: empty)   1 composer holds other text, nothing typed
 #        2 no composer on screen (a modal, a loading screen), nothing typed
 #        3 another writer holds the lock, nothing typed
 #        4 typed, but the composer then held something else; Enter NOT pressed
+#          (--twice: Enter pressed twice and our text is still sitting in the composer)
 #        5 a tmux call failed   124 a tmux call timed out   64 usage
 set -u
 
@@ -41,7 +63,8 @@ usage: waterbear-pane [--force] [--twice] <target> <text>
   --state   look only: print the composer's content, exit 0 empty / 1 holds text / 2 no composer
   --force   type even when the composer holds other text, and submit without the second look
   --twice   after Enter, if the composer still holds exactly our text (a slash command's
-            picker ate the Enter), press Enter once more
+            picker ate the Enter), press Enter once more, then look again: 0 only if
+            the text is gone, 4 if it is still there
 
   WB_PANE_LOCK_DIR   where the per-body locks live (default ~/.claude/waterbear-locks)
   WB_PANE_LOCK_WAIT  seconds to wait for another writer before giving up with exit 3 (default 15)
@@ -152,6 +175,11 @@ read_box() {
     { gsub(esc "\\[([0-9]+;)*2(;[0-9]+)*m[^" esc "]*", "") }
     # mid-turn the prompt itself is gray. keep it and any text after it.
     { gsub(esc "\\[38;5;240m *[^ " esc "❯>][^" esc "]*", "") }
+    # a placeholder is ghost text too, and it is proven by its colour, not by its words:
+    # only a span drawn in a set foreground colour is dropped. the same words in the
+    # default colour are something a person typed. "Press up to edit queued messages" is
+    # the 2.1.257+ one for an empty composer with queued input behind it (#35).
+    { gsub(esc "\\[([0-9]+;)*38;[0-9;]*m *(Try \"|Press up to edit queued messages)[^" esc "]*", "") }
     # every remaining escape sequence: styling, not content
     { gsub(esc "\\[[0-9;]*[A-Za-z]", "") }
     { sub(/^[[:space:]]*│/, ""); sub(/│[[:space:]]*$/, ""); sub(/[[:space:]]+$/, ""); c[NR] = $0 }
@@ -162,18 +190,44 @@ read_box() {
       # a list row ("❯ 1. Bash") shares the composer mark: that box is a menu
       if (l ~ /^[[:space:]]*(>|❯)[[:space:]]+[0-9]+\./) exit 2
       sub(/^[[:space:]]*(>|❯)[[:space:]]*/, "", l)
-      # placeholders, not input. "Press up to edit queued messages" is the 2.1.257+ one
-      # for an empty composer with queued input behind it: typing into it just queues (#35)
-      if (bot - top == 2 && (l ~ /^Try "/ || l ~ /^Press up to edit queued messages$/)) l = ""
       c[top + 1] = l
       for (i = top + 1; i < bot; i++) { if (c[i] ~ /[^[:space:]]/) busy = 1; print c[i] }
       exit busy + 0
     }')
 }
 
-# the client wraps a long line inside the box, so "the box holds exactly our text" is a
-# comparison with all whitespace removed from both sides.
-squash() { printf '%s' "$1" | sed "s/$nbsp/ /g" | LC_ALL=C tr -d ' \t\n'; }
+# Does $BOX hold exactly $TEXT? Interior spaces count: "/r c" is not "/rc". The only thing
+# forgiven is what the client does to a long line by itself: it breaks the line, and it
+# indents the lines that follow. So the text is matched line by line, and whitespace is
+# skipped only where the box has a line break. Whitespace at the very start and end of
+# the text cannot be seen in a capture and is not compared.
+#
+# $1 = strict, for a box we did not just type into ourselves. There a line break must
+# also LOOK like wrapping: the next line's first word would not have fit on the line
+# above (within a margin, the client may keep a few columns free). A short line followed
+# by another is a newline somebody typed, and that box is not ours.
+WIDTH=80
+box_is_ours() {
+  local strict="${1:-}" rest line word first=1 prev=0
+  rest="$(printf '%s' "$TEXT" | sed "s/$nbsp/ /g")"
+  rest="${rest#"${rest%%[! ]*}"}"
+  while IFS= read -r line; do
+    line="${line#"${line%%[! ]*}"}"; line="${line%"${line##*[! ]}"}"
+    [ -n "$line" ] || return 1                 # wrapping does not make an empty line
+    if [ "$first" -eq 0 ]; then
+      if [ -n "$strict" ]; then
+        word="${line%% *}"
+        [ $(( prev + 1 + ${#word} )) -gt $(( WIDTH - 12 )) ] || return 1
+      fi
+      rest="${rest#"${rest%%[! ]*}"}"
+    fi
+    case "$rest" in "$line"*) rest="${rest#"$line"}" ;; *) return 1 ;; esac
+    prev=${#line}; first=0
+  done <<EOF
+$BOX
+EOF
+  [ -z "${rest// /}" ]
+}
 
 if [ "$STATE" -eq 1 ]; then
   rc=0; read_box || rc=$?
@@ -185,7 +239,7 @@ fi
 # an escape would be read as a key. tab, newline and return become a space so words do not
 # run together; every other byte in 0x00-0x1F and 0x7F is dropped.
 TEXT="$(printf '%s' "$*" | LC_ALL=C tr '\t\n\r' '   ' | LC_ALL=C tr -d '\000-\037\177')"
-[ -n "$(squash "$TEXT")" ] || { say "nothing to type"; exit 64; }
+[ -n "${TEXT// /}" ] || { say "nothing to type"; exit 64; }
 
 # THE LOCK. A directory, because mkdir is atomic and macOS has no flock(1). It is named
 # for the tmux session, and it holds one file named for its owner's pid. A lock whose
@@ -224,19 +278,27 @@ lock_drop() {
 trap lock_drop EXIT
 trap 'exit 130' INT TERM
 
-bounded_out "$TMUX_SECS" tmux display-message -p -t "$TARGET" '#{session_name}'
+# PIN THE PANE. Asked once: the pane id, its width, and the session it belongs to. From
+# here on every look and every key names the pane id, so a window switch in the session
+# cannot move the Enter to a pane we never looked at. The lock stays named for the
+# SESSION: a body is one session, the guard and every other writer name it that way, and
+# it keeps two writers apart even when they were handed different panes of one body.
+bounded_out "$TMUX_SECS" tmux display-message -p -t "$TARGET" '#{pane_id} #{pane_width} #{session_name}'
 case $? in 0) ;; 124) say "tmux did not answer"; exit 124 ;; *) say "no tmux target '$TARGET'"; exit 5 ;; esac
-SESSION="$(printf '%s' "$BOUNDED_OUT" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
+PANE_ID="${BOUNDED_OUT%% *}"; rest="${BOUNDED_OUT#* }"
+case "$PANE_ID" in %[0-9]*) ;; *) say "no tmux target '$TARGET'"; exit 5 ;; esac
+case "${rest%% *}" in ''|*[!0-9]*) ;; *) WIDTH="${rest%% *}" ;; esac
+SESSION="$(printf '%s' "${rest#* }" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
 [ -n "$SESSION" ] || { say "no tmux target '$TARGET'"; exit 5; }
+TARGET="$PANE_ID"
 
 lock_take "$SESSION" || { say "another writer holds $LOCK_DIR/$SESSION.lock; nothing typed"; exit 3; }
 
-want="$(squash "$TEXT")"
 rc=0; read_box || rc=$?
 type_it=1
 case "$rc" in
   0) ;;
-  1) if [ "$(squash "$BOX")" = "$want" ]; then
+  1) if box_is_ours strict; then
        type_it=0   # ours, typed by an attempt that never got to Enter: do not type it twice
      elif [ "$FORCE" -ne 1 ]; then
        say "the composer holds text; nothing typed"; exit 1
@@ -252,7 +314,7 @@ if [ "$type_it" -eq 1 ]; then
     i=0; ours=0
     while :; do
       read_box
-      if [ "$(squash "$BOX")" = "$want" ]; then ours=1; break; fi
+      if box_is_ours; then ours=1; break; fi
       [ "$i" -ge $(( SETTLE * 5 )) ] && break
       sleep 0.2
       i=$(( i + 1 ))
@@ -265,6 +327,17 @@ tm send-keys -t "$TARGET" Enter || { rc=$?; say "typed, but the Enter send faile
 if [ "$TWICE" -eq 1 ]; then
   sleep 1
   read_box
-  if [ "$(squash "$BOX")" = "$want" ]; then tm send-keys -t "$TARGET" Enter || true; fi
+  if box_is_ours; then
+    tm send-keys -t "$TARGET" Enter || { rc=$?; say "the first Enter did not submit and the second Enter send failed; not submitted"; exit "$rc"; }
+    # 0 only if that one took: look until our text is gone
+    i=0
+    while :; do
+      sleep 0.2
+      read_box
+      box_is_ours || break
+      [ "$i" -ge $(( SETTLE * 5 )) ] && { say "Enter pressed twice and the text is still in the composer; not submitted"; exit 4; }
+      i=$(( i + 1 ))
+    done
+  fi
 fi
 exit 0

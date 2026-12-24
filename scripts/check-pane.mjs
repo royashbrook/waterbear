@@ -29,7 +29,7 @@ const nb = "\u00a0", esc = "\x1b";
 // ---- the fake client: `node check-pane.mjs --client <file>` inside the private pane ----
 if (process.argv[2] === "--client") {
   const outFile = process.argv[3];
-  let draft = "", gray = false, mid = false, count = 0;
+  let draft = "", gray = false, mid = false, menu = false, count = 0;
   const draw = () => {
     const cols = process.stdout.columns || 80;
     // the rule is drawn in the same gray as a suggestion, as a real theme may
@@ -41,7 +41,9 @@ if (process.argv[2] === "--client") {
       for (const [j, chunk] of chunks.entries()) rows.push((i === 0 && j === 0 ? mark : "  ") + chunk);
     }
     if (draft === "" && gray) rows[0] = mark + esc + "[38;5;240msuggestion" + esc + "[0m";
-    const screen = ["submitted " + count, "", rule, ...rows, rule, "  ? for shortcuts"];
+    const screen = menu
+      ? ["Do you want to proceed?", "❯ 1. Yes", "  2. No", "", "Enter to confirm"]
+      : ["submitted " + count, "", rule, ...rows, rule, "  ? for shortcuts"];
     process.stdout.write(esc + "[H" + screen.map((l) => l + esc + "[K").join("\r\n") + esc + "[J");
   };
   process.stdin.setRawMode(true);
@@ -57,6 +59,7 @@ if (process.argv[2] === "--client") {
       else if (c === 127) draft = draft.slice(0, -1);
       else if (c === 7) gray = !gray;                  // ctrl-g: show a gray suggestion when empty
       else if (c === 20) mid = !mid;                   // ctrl-t: the gray mid-turn prompt
+      else if (c === 15) menu = !menu;                 // ctrl-o: a menu covers the composer
       else if (c >= 32) draft += ch;
     }
     draw();
@@ -67,9 +70,14 @@ if (process.argv[2] === "--client") {
 }
 
 async function main() {
-  const which = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" });
-  const realTmux = which.stdout.trim();
+  const which = spawnSync("/bin/sh", ["-c", "command -v tmux"], { encoding: "utf8" });
+  const realTmux = (which.stdout || "").trim();
   if (!realTmux) {
+    // a skip is a pass nobody ran. the test job sets WB_REQUIRE_TMUX=1 so it cannot happen there.
+    if (process.env.WB_REQUIRE_TMUX === "1") {
+      console.log("pane checks FAILED: WB_REQUIRE_TMUX=1 and no tmux on PATH");
+      process.exit(1);
+    }
     console.log("pane checks SKIPPED: no tmux on PATH (they need a private tmux server)");
     return;
   }
@@ -77,7 +85,7 @@ async function main() {
   const base = fs.existsSync("/private/tmp") ? "/private/tmp" : os.tmpdir();
   const T = fs.mkdtempSync(path.join(base, "wbtest-"));
   const sock = T + "/s", bin = T + "/bin", home = T + "/home";
-  const out = T + "/submitted", bell = T + "/bell", calls = T + "/calls", enters = T + "/enters";
+  const out = T + "/submitted", out1 = T + "/submitted1", bell = T + "/bell", calls = T + "/calls", enters = T + "/enters";
   const locks = home + "/.claude/waterbear-locks";
   const pane = path.join(here, "waterbear-pane");
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -90,10 +98,14 @@ async function main() {
 
   try {
     fs.mkdirSync(bin); fs.mkdirSync(home + "/.local/bin", { recursive: true });
-    // the stub tmux: every call goes to the private socket. three hooks, each a file:
+    // the stub tmux: every call goes to the private socket. its hooks, each a file:
     //   before-type / after-type  a person's keystrokes, sent just before / after the
     //                             machine's own literal text (one shot)
     //   fail-enter                every Enter send fails without reaching the pane
+    //   enter-plan                one line per Enter, used up in order: "eat" reports success
+    //                             without sending (a picker took it), "fail" fails
+    //   switch-after-type         once the machine text is typed, every look at the pane is
+    //                             followed by the session's active window changing to 1
     fs.writeFileSync(bin + "/tmux", `#!/bin/bash
 T='${T}'; real='${realTmux}'
 printf '%s\\n' "$*" >> "$T/calls"
@@ -105,12 +117,24 @@ fi
 if [ "$lit" = 0 ] && [ "$last" = Enter ]; then
   printf 'x\\n' >> "$T/enters"
   [ -e "$T/fail-enter" ] && exit 1
+  if [ -s "$T/enter-plan" ]; then
+    plan="$(head -n 1 "$T/enter-plan")"; tail -n +2 "$T/enter-plan" > "$T/enter-plan.next"; mv -f "$T/enter-plan.next" "$T/enter-plan"
+    [ "$plan" = eat ] && exit 0
+    [ "$plan" = fail ] && exit 1
+  fi
 fi
 "$real" -S "$T/s" "$@"; rc=$?
 if [ "$lit" = 1 ] && [ -s "$T/after-type" ]; then
   "$real" -S "$T/s" send-keys -t wbt -l "$(cat "$T/after-type")"; rm -f "$T/after-type"
 fi
+if [ "$lit" = 1 ] && [ -e "$T/switch-after-type" ]; then : > "$T/typed"; fi
+if [ "\${1:-}" = capture-pane ] && [ -e "$T/typed" ]; then "$real" -S "$T/s" select-window -t wbt:1; fi
 exit $rc
+`, { mode: 0o755 });
+    // the guard's tick is a hard `sleep 10`. with the fast-tick file present it is 0.3s.
+    fs.writeFileSync(bin + "/sleep", `#!/bin/sh
+[ "$1" = 10 ] && [ -e '${T}/fast-tick' ] && exec /bin/sleep 0.3
+exec /bin/sleep "$@"
 `, { mode: 0o755 });
     fs.writeFileSync(bin + "/claude", "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     fs.writeFileSync(bin + "/curl", "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -128,11 +152,12 @@ exit $rc
     const up = spawnSync(realTmux, ["-S", sock, "-f", "/dev/null", "new-session", "-d", "-s", "wbt", "-x", "80", "-y", "24",
       `'${process.execPath}' '${self}' --client '${out}'`], { env: serverEnv, encoding: "utf8" });
     if (up.status !== 0) throw new Error("cannot start the private tmux server: " + up.stderr);
+    real("new-window", "-d", "-t", "wbt:1", `'${process.execPath}' '${self}' --client '${out1}'`);
     real("new-session", "-d", "-s", "wbplain", "-x", "80", "-y", "24", "printf 'loading\\n'; sleep 600");
 
-    const screen = () => real("capture-pane", "-p", "-t", "wbt").stdout;
-    const box = () => { // the lines between the two rules, as a person would read them
-      const rows = screen().split("\n"), edges = rows.flatMap((r, i) => (r.startsWith("───") ? [i] : []));
+    const screen = (win = 0) => real("capture-pane", "-p", "-t", "wbt:" + win).stdout;
+    const box = (win = 0) => { // the lines between the two rules, as a person would read them
+      const rows = screen(win).split("\n"), edges = rows.flatMap((r, i) => (r.startsWith("───") ? [i] : []));
       return edges.length < 2 ? null : rows.slice(edges[0] + 1, edges[1]).map((r) => r.replaceAll(nb, " ").trimEnd()).join("\n");
     };
     const waitFor = async (fn, ms = 5000) => {
@@ -141,13 +166,14 @@ exit $rc
     };
     if (!(await waitFor(() => screen().includes("? for shortcuts")))) throw new Error("the fake client never drew its composer");
 
-    const human = (text) => real("send-keys", "-t", "wbt", "-l", text);
-    const key = (...k) => real("send-keys", "-t", "wbt", ...k);
-    const submitted = () => (fs.existsSync(out) ? fs.readFileSync(out, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+    const human = (text, win = 0) => real("send-keys", "-t", "wbt:" + win, "-l", text);
+    const key = (...k) => real("send-keys", "-t", "wbt:0", ...k);
+    const submitted = (file = out) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
     const count = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).length : 0);
     const reset = async () => {
-      key("C-u");
-      for (const f of [out, calls, enters, T + "/before-type", T + "/after-type", T + "/fail-enter"]) fs.rmSync(f, { force: true });
+      real("select-window", "-t", "wbt:0");
+      key("C-u"); real("send-keys", "-t", "wbt:1", "C-u");
+      for (const f of [out, out1, calls, enters, ...["before-type", "after-type", "fail-enter", "enter-plan", "switch-after-type", "typed", "fast-tick"].map((h) => T + "/" + h)]) fs.rmSync(f, { force: true });
       fs.rmSync(locks, { recursive: true, force: true });
       await waitFor(() => box() === "❯");
     };
@@ -165,7 +191,7 @@ exit $rc
     const startGuard = (content) => {
       fs.writeFileSync(bell, content); fs.writeFileSync(bell + ".offset", "0");
       fs.rmSync(home + "/.claude/rc-launches-wbt", { force: true });
-      return spawn("bash", [guard], { env: { ...env, CLAUDE_RC_NAME: "wbt", CLAUDE_RC_DIR: T, CLAUDE_RC_DOORBELL: bell }, detached: true, stdio: "ignore" });
+      return spawn("bash", [guard], { env: { ...env, CLAUDE_RC_NAME: "wbt", CLAUDE_RC_DIR: T, CLAUDE_RC_DOORBELL: bell }, detached: true, stdio: ["ignore", "ignore", fs.openSync(T + "/guard.err", "w")] });
     };
     const stopGuard = (g) => {
       try { process.kill(-g.pid, "SIGKILL"); } catch {}
@@ -345,10 +371,109 @@ exit $rc
       check("helper: a line long enough to wrap in the box is still recognised and submitted",
         r.status === 0 && JSON.stringify(submitted()) === JSON.stringify([long]), { status: r.status, got: submitted() });
     }
+
+    // ---------------- the pane is pinned ----------------
+    await reset();
+    {
+      human("a draft in the other window", 1);
+      fs.writeFileSync(T + "/switch-after-type", "");
+      const r = runPane(["wbt", "pinned ring"]);
+      const here0 = submitted(), there = submitted(out1);
+      check("pinned: the active window changes after the second look; Enter still goes to the pane that was typed into",
+        there.length === 0 && box(1) === "❯ a draft in the other window"
+        && ((r.status === 0 && JSON.stringify(here0) === JSON.stringify(["pinned ring"])) || (r.status !== 0 && here0.length === 0)),
+        { status: r.status, here: here0, there, other: box(1) });
+    }
+
+    // ---------------- "exactly our text" keeps its spaces ----------------
+    await reset();
+    {
+      human("/r c");
+      const r = runPane(["wbt", "/rc"]);
+      check("exact: '/r c' in the box is not '/rc'; exit 1, no Enter, nothing typed",
+        r.status === 1 && submitted().length === 0 && count(enters) === 0 && box() === "❯ /r c", { status: r.status, got: submitted(), box: box() });
+    }
+    await reset();
+    {
+      human("first half"); key("C-j"); human("second half");
+      const r = runPane(["wbt", "first half second half"]);
+      check("exact: a person's two-line draft is not our one line; exit 1, no Enter",
+        r.status === 1 && submitted().length === 0 && count(enters) === 0, { status: r.status, got: submitted(), box: box() });
+    }
+    await reset();
+    {
+      const long = "[doorbell] " + Array.from({ length: 40 }, (_, i) => "word" + i).join(" ");
+      human(long); await waitFor(() => (box() || "").includes("word39"));
+      const r = runPane(["wbt", long]);
+      const typedAgain = !fs.existsSync(calls) || fs.readFileSync(calls, "utf8").includes(" -l ");
+      check("exact: a long ring left typed and wrapped by the client is still ours; one Enter, not typed again",
+        r.status === 0 && count(enters) === 1 && !typedAgain && JSON.stringify(submitted()) === JSON.stringify([long]), { status: r.status, enters: count(enters), typedAgain, got: submitted() });
+    }
+
+    // ---------------- --twice reports what happened ----------------
+    await reset();
+    {
+      fs.writeFileSync(T + "/enter-plan", "eat\nfail\n");
+      const r = runPane(["--twice", "wbt", "/help"]);
+      check("twice: the picker eats the first Enter and the second send fails; exit 5, not 0",
+        r.status === 5 && submitted().length === 0 && box() === "❯ /help", { status: r.status, got: submitted(), box: box() });
+    }
+    await reset();
+    {
+      fs.writeFileSync(T + "/enter-plan", "eat\neat\n");
+      const r = runPane(["--twice", "wbt", "/help"]);
+      check("twice: both Enters change nothing and the text is still in the box; exit 4, said on stderr",
+        r.status === 4 && /still/.test(r.stderr) && submitted().length === 0 && box() === "❯ /help", { status: r.status, err: r.stderr, got: submitted() });
+    }
+    await reset();
+    {
+      fs.writeFileSync(T + "/enter-plan", "eat\n");
+      const r = runPane(["--twice", "wbt", "/help"]);
+      check("twice: the second Enter submits; exit 0, two Enters, one line",
+        r.status === 0 && count(enters) === 2 && JSON.stringify(submitted()) === JSON.stringify(["/help"]), { status: r.status, enters: count(enters), got: submitted() });
+    }
+
+    // ---------------- a placeholder is proven by its styling ----------------
+    await reset();
+    {
+      human('Try "check later"');
+      const state = runPane(["--state", "wbt"]).status;
+      const r = runPane(["wbt", "[doorbell] sample"]);
+      check("placeholder: a typed draft that starts with Try \" is real input; exit 1, nothing typed after it",
+        state === 1 && r.status === 1 && submitted().length === 0 && box() === '❯ Try "check later"', { state, status: r.status, got: submitted(), box: box() });
+    }
+
+    // ---------------- the guard says when a ring is stuck, once ----------------
+    await reset();
+    {
+      key("C-o"); await waitFor(() => screen().includes("Do you want to proceed?"));
+      fs.writeFileSync(T + "/fast-tick", "");
+      const g = startGuard("ring-f\n");
+      await sleep(4000);                                   // a menu on screen for several ticks
+      const during = fs.readFileSync(T + "/guard.err", "utf8").split("\n").filter(Boolean);
+      key("C-o");
+      await waitFor(() => submitted().length === 1, 8000);
+      await sleep(500);
+      const off = stopGuard(g);
+      const log = fs.readFileSync(T + "/guard.err", "utf8").split("\n").filter(Boolean);
+      const tries = Number((log[1] || "").match(/(\d+) tries/)?.[1] || 0);
+      check("guard log: a menu over the composer for several ticks gives one line when the deferral starts and one when it ends",
+        during.length === 1 && /deferred/.test(during[0]) && /exit 2/.test(during[0]) && log.length === 2 && /delivered/.test(log[1]) && tries >= 3
+        && JSON.stringify(submitted()) === JSON.stringify(["[doorbell] ring-f"]) && off === 7, { log, off, got: submitted() });
+    }
+
+    // ---------------- no tmux: skip by default, fail when the job requires it ----------------
+    {
+      fs.mkdirSync(T + "/empty");
+      const run = (extra) => spawnSync(process.execPath, [self], { env: { PATH: T + "/empty", ...extra }, encoding: "utf8" });
+      const skip = run({}), must = run({ WB_REQUIRE_TMUX: "1" });
+      check("no tmux: skipped without WB_REQUIRE_TMUX, a failure with it",
+        skip.status === 0 && /SKIPPED/.test(skip.stdout) && must.status === 1 && /FAILED/.test(must.stdout), { skip: skip.status, must: must.status });
+    }
   } finally {
     real("kill-server");
     fs.rmSync(T, { recursive: true, force: true });
   }
   if (failures) { console.log("pane checks: " + failures + " failed"); process.exit(1); }
-  console.log("pane ok: one writer at a time, nothing glued, nothing submitted that was not ours");
+  console.log("pane ok: one writer at a time, one pinned pane, Enter only on a box that held exactly our text");
 }

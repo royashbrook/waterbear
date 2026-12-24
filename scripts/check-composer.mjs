@@ -28,8 +28,17 @@ for (const [label, input, expected] of [
   ["typed suffix", boxed("❯ " + gray + "draft"), busy],
   ["different color", boxed("❯ \x1b[38;5;241mdraft"), busy],
   ["plain", boxed("❯ suggestion"), busy],
-  ["placeholder", boxed('❯ Try "fix the tests"'), empty],
-  ["queued placeholder", boxed("❯ Press up to edit queued messages"), empty],
+  // a placeholder is proven by its styling. the same words in the default colour were typed.
+  ["placeholder, faint", boxed('❯ \x1b[2mTry "fix the tests"\x1b[0m'), empty],
+  ["placeholder, gray", boxed('❯' + nb + '\x1b[38;5;240mTry "fix the tests"\x1b[39m'), empty],
+  ["placeholder, another gray", boxed('❯' + nb + '\x1b[38;5;245mTry "fix the tests"\x1b[39m'), empty],
+  ["placeholder, rgb gray", boxed('❯' + nb + '\x1b[38;2;136;136;136mTry "fix the tests"\x1b[39m'), empty],
+  ["queued placeholder, gray", boxed("❯" + nb + "\x1b[38;5;245mPress up to edit queued messages\x1b[39m"), empty],
+  ["placeholder words typed plain", boxed('❯ Try "check later"'), busy],
+  ["queued placeholder words typed plain", boxed("❯ Press up to edit queued messages"), busy],
+  ["placeholder words in bold only", boxed('❯ \x1b[1mTry "check later"\x1b[0m'), busy],
+  ["gray placeholder, then typed text", boxed('❯' + nb + '\x1b[38;5;245mTry "x"\x1b[39m typed'), busy],
+  ["other gray text is not a placeholder", boxed("❯" + nb + "\x1b[38;5;245mdraft\x1b[39m"), busy],
   ["rule drawn in gray", boxed("❯" + nb, grayRule), empty],
   ["rule drawn in gray, draft", boxed("❯ draft", grayRule), busy],
   ["side borders", ["╭" + rule + "╮", "│ >" + nb + "        │", "╰" + rule + "╯"].join("\n"), empty],
@@ -75,6 +84,34 @@ if (literal(guard).length !== 1 || !literal(guard)[0].includes('"$NUDGE"')) {
 if (!guard.includes('"$PANE" "$NAME" "[doorbell] $msg"') || !install.includes('mv -f "$BIN_DIR/waterbear-pane.new" "$BIN_DIR/waterbear-pane"')) {
   console.error("the guard must ring through waterbear-pane, and the installer must put it beside the guard");
   failures++;
+}
+// --force is a person's flag. the guard and restart never pass it; selfcmd passes it only
+// from its own --force, which a person typed.
+const restart = readFileSync(new URL("waterbear-restart", dir), "utf8");
+const selfcmd = readFileSync(new URL("waterbear-selfcmd", dir), "utf8");
+const forced = (text) => text.split("\n").filter((l) => l.includes('"$PANE"') && l.includes("--force"));
+const forceSet = selfcmd.split("\n").filter((l) => /FORCE=1/.test(l));
+if (forced(guard).length || forced(restart).length || /--force/.test(guard)
+  || forced(selfcmd).length !== 1 || !selfcmd.includes('if [ "$FORCE" -eq 1 ]; then\n    "$PANE" --twice --force "$TARGET" "$TEXT"')
+  || forceSet.length !== 1 || !/^\s*--force\)\s+FORCE=1; shift ;;$/.test(forceSet[0])) {
+  console.error("--force must stay a manual flag: never in the guard or restart, and in selfcmd only behind its own --force");
+  failures++;
+}
+// the places that type without waterbear-pane are named where they are, and in its header
+for (const [where, text, words] of [
+  ["waterbear-pane header", source, ["first-launch wake", "Resume from summary", "Up Up Enter, Escape", "selfcmd --keys"]],
+  ["guard", guard, ["NOT through waterbear-pane: the first-launch wake", "NOT through waterbear-pane: a menu choice"]],
+  ["waterbear-restart", restart, ["NOT through waterbear-pane: menu navigation"]],
+  ["waterbear-selfcmd", selfcmd, ["NOT through waterbear-pane: named keys for a modal"]],
+]) {
+  for (const w of words) if (!text.includes(w)) { console.error(where, "no longer names its exception:", w); failures++; }
+}
+// menu keys stay out of the helper: it is only ever handed text
+for (const [name, text] of [["guard", guard], ["waterbear-restart", restart], ["waterbear-selfcmd", selfcmd]]) {
+  const calls = text.split("\n").filter((l) => l.includes('"$PANE" ') && !/^\s*#/.test(l) && !l.includes("--state"));
+  if (calls.some((l) => !/"\$PANE" (--twice |--twice --force )?"\$(NAME|TARGET)" ("\[doorbell\] \$msg"|'\/rc'|"\$TEXT")/.test(l))) {
+    console.error(name, "hands waterbear-pane something other than a line of text:", calls); failures++;
+  }
 }
 for (const name of ["waterbear-restart", "waterbear-selfcmd"]) {
   const text = readFileSync(new URL(name, dir), "utf8");

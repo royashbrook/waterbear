@@ -208,6 +208,8 @@ EOF
       fi
     done
     emit_attach
+    # NOT through waterbear-pane: named keys for a modal, sent as asked. the helper only
+    # types text into a composer, and a modal is not one.
     ( tmux send-keys -t "$TARGET" "${ARGS[@]}"
       settle_and_capture "keys: ${ARGS[*]}" ) >/dev/null 2>&1 &
     disown 2>/dev/null || true
@@ -254,7 +256,7 @@ emit_attach
 
 # Fork the driver so it outlives this turn. waterbear-pane types the text under the body
 # lock, looks again, and submits only if the box holds exactly this text (so a person who
-# started typing meanwhile is never submitted). --twice: a slash command opens a picker
+# started typing meanwhile is not submitted with it). --twice: a slash command opens a picker
 # and the first Enter only dismisses that; if the text is still sitting in the box a
 # second later, it submits once more. then the screen is recorded, with what happened.
 (

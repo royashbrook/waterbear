@@ -116,6 +116,8 @@ rc_reset() {
     return 1
   fi
   echo "  current registration: $old_url"
+  # NOT through waterbear-pane: menu navigation (Up Up Enter here, Escape above) is keys for
+  # a menu, and the helper only types text into a composer.
   # menu order: Disconnect this session / Show QR code / Continue (cursor starts on Continue)
   tmux send-keys -t "$NAME" Up Up; sleep 1; tmux send-keys -t "$NAME" Enter
   if ! wait_for_text "$NAME" 'Remote Control disconnected' 10; then

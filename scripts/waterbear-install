@@ -644,6 +644,7 @@ if ! tmux has-session -t "$NAME" 2>/dev/null; then
     # A large session resumes behind a "Resume from summary / Resume full / Don't ask again" prompt
     # that a blind keystroke can't navigate. If it's showing, pick the recommended SUMMARY option
     # (option 1 is pre-highlighted, so Enter selects it) and let it load.
+    # NOT through waterbear-pane: a menu choice, not text for a composer.
     if tmux capture-pane -pt "$NAME" 2>/dev/null | grep -q "Resume from summary"; then
       tmux send-keys -t "$NAME" Enter
       sleep 3
@@ -653,6 +654,9 @@ if ! tmux has-session -t "$NAME" 2>/dev/null; then
     # concatenate onto (and garble) your text. On an empty box the leading Enter is a harmless no-op.
     # NOTE: this deliberately re-sends whatever was queued. That's the intended behavior here (it's
     # something you already typed), see README "the wake re-sends queued input" for the caveat.
+    # NOT through waterbear-pane: the first-launch wake runs once, before any doorbell, on a
+    # session nobody else types into yet, and it SUBMITS queued input on purpose, which the
+    # helper exists to refuse. it is the one place the guard types text by itself.
     tmux send-keys -t "$NAME" Enter
     sleep 2
     tmux send-keys -t "$NAME" -l "$NUDGE"
@@ -691,6 +695,10 @@ if [ -n "$DOORBELL" ]; then
     printf '%s' "$db_off" > "$OFF_FILE" 2>/dev/null || true
   fi
 fi
+# a ring that cannot be delivered is retried every tick. the log gets ONE line when that
+# starts (which answer, since when) and one when it ends, not a line per tick: a menu left
+# open or a draft left in the composer otherwise defers rings for hours without a word.
+defer_rc=0; defer_since=0; defer_tries=0
 net_state=up; down_since=0; last_tick=$(date +%s); last_probe=0
 while tmux has-session -t "$NAME" 2>/dev/null; do
   # SUSPEND/WAKE RESPAWN: date is wall-clock, so a loop gap far larger than our ~10s interval means the
@@ -762,15 +770,30 @@ while tmux has-session -t "$NAME" 2>/dev/null; do
         send_rc=0
         "$PANE" "$NAME" "[doorbell] $msg" 2>/dev/null || send_rc=$?
         if [ "$send_rc" -eq 0 ]; then
+          if [ "$defer_rc" -ne 0 ]; then
+            printf 'waterbear: ring delivered after %ss deferred, %s tries (last answer: waterbear-pane exit %s)\n' "$(( $(date +%s) - defer_since ))" "$defer_tries" "$defer_rc" >&2
+            defer_rc=0; defer_tries=0
+          fi
           db_off=$(( db_off + line_len + 1 ))               # consume ONLY after a successful send
           printf '%s' "$db_off" > "$OFF_FILE" 2>/dev/null || true
           sleep 1
         else
-          # Label the ones that are not routine deferral, or a recurrence reads as
-          # ordinary churn: a TIMEOUT means the tmux server did not answer, and 4 means
-          # the ring is sitting in the composer next to text somebody else typed.
-          [ "$send_rc" -eq 124 ] && printf 'waterbear: tmux TIMED OUT (server not answering); ring deferred, offset untouched\n' >&2
-          [ "$send_rc" -eq 4 ] && printf 'waterbear: ring typed but the composer then held other text; not submitted, offset untouched\n' >&2
+          # one line per episode. a new line only when the answer changes (a ring typed
+          # beside somebody else's text answers 4 once and 1 from then on).
+          if [ "$send_rc" -ne "$defer_rc" ]; then
+            case "$send_rc" in
+              1)   why="the composer holds text" ;;
+              2)   why="no composer on screen (a menu or a prompt is up)" ;;
+              3)   why="another writer holds the body lock" ;;
+              4)   why="ring typed but the composer then held other text; NOT submitted" ;;
+              124) why="tmux TIMED OUT (server not answering)" ;;
+              *)   why="tmux call failed" ;;
+            esac
+            [ "$defer_rc" -eq 0 ] && { defer_since=$(date +%s); defer_tries=0; }
+            defer_rc=$send_rc
+            printf 'waterbear: ring deferred at %s, waterbear-pane exit %s: %s. offset untouched, retrying every tick\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$send_rc" "$why" >&2
+          fi
+          defer_tries=$(( defer_tries + 1 ))
           break                                              # not delivered: offset untouched, retry
         fi
       done
