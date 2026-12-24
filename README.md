@@ -396,8 +396,10 @@ broke was acquired at process start and can't be re-acquired in-process:
 - **the CLI is stale** (a respawn comes up on the newer installed version, so restart doubles as the
   upgrade path).
 
-The fix in all of these is the same: kill the session and let the guard resume it. A respawn is ~15s
-and comes back mid-thread as the same session. Before you pull the pin:
+The fix in all of these is the same: restart the body and let the guard resume it. A respawn is ~15s
+and comes back mid-thread as the same session. Do it with the restart script, not a raw
+`tmux kill-session`: a raw kill checks nothing, and the script checks which session and which pane
+it is about to act on. Before you pull the pin:
 
 1. **Confirm the id file points at THIS session.** `~/.claude/rc-session-<name>` should hold the
    current session id and the tmux pane's pid should be your own `claude` process. A wrong id resumes
@@ -405,14 +407,18 @@ and comes back mid-thread as the same session. Before you pull the pin:
 2. **Flush first.** A respawn is a fresh context load, not a guarantee: commit and push anything you
    care about (a clean `git status` in every repo you touched), because resume replays the transcript
    but a fresh-fallback does not.
-3. **Kill the tmux session, not just the pid:** `tmux kill-session -t <name>`. That's the exact
-   condition the guard's loop watches, so there's no window where the pane is dead but the guard is
-   still looping.
-4. Then launchd re-runs the guard, which resumes the pinned id and types the wake.
+3. **Restart through the script:** `scripts/waterbear-restart <name>` (`--self` from inside the
+   body, `--rc` when remote control is what dropped, `--why "…"` to leave the body the reason). It
+   takes the exact session name, refuses a session with more than one pane or window, a busy
+   composer or a turn in flight, and kills only the client in that one pane, never the guard. A
+   refusal says why; clear what it names and run it again, do not go around it with a raw kill.
+   When the id is what is wrong (step 1), re-run the installer instead: it restarts a body only
+   for a caller it can show is that body, and refuses otherwise.
+4. Then the guard brings the session back, resumes the pinned id and types the wake.
 
 Two safety properties make this safe to do on purpose: the resume id is **consumed before use** (a bad
 id falls through to a fresh start instead of crashlooping), and the crashloop backoff needs **4
-launches in 120s** before it trips, so a single deliberate kill never does.
+launches in 120s** before it trips, so a single deliberate restart never does.
 
 ## the wake re-sends queued input
 

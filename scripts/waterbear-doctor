@@ -215,8 +215,10 @@ LAG_PY
       if [ -n "$lag" ]; then
         printf '                 BODY MEMORY IS ~%s MINUTES BEHIND: another surface wrote the transcript\n' "$lag"
         printf '                 after this body last loaded it. the id is right, the memory is not.\n'
-        printf '                 fix: restart the body (tmux kill-session -t %s; the guard respawns\n' "$name"
-        printf '                 it onto the complete file).\n'
+        printf '                 fix: restart the body so it reloads the complete file:\n'
+        printf '                 waterbear-restart %s   (or re-run the installer from a window of this\n' "$name"
+        printf '                 conversation). not a raw tmux kill-session: both of those check which\n'
+        printf '                 body they are about to restart, and a raw kill checks nothing.\n'
         rc=1
       fi
     fi
