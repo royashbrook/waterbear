@@ -289,18 +289,40 @@ TEXT="$(printf '%s' "$*" | LC_ALL=C tr '\t\n\r' '   ' | LC_ALL=C tr -d '\000-\03
 # owner is dead is taken over by RENAMING that file to our own pid: rename is atomic, so
 # when two waiters both see the dead owner exactly one of them wins, and nobody ever
 # removes a lock a live owner just made.
+#
+# THE CLAIM IS THE OWNER FILE, AND IT ONLY STANDS ALONE. mkdir(2) is atomic, but the exit
+# status of mkdir(1) is not on every host: uutils mkdir 0.10 (Ubuntu 26.04) exits 0 when it
+# loses the race, because the directory is there by the time it looks. Two writers were
+# both told "you made it", and both typed. So after either way in, a writer looks in the
+# lock: its own owner file must be the only one. Each writer makes its file before it
+# looks, so two cannot both see themselves alone. One that sees company takes its file
+# back out and waits a random part of a second, so the two do not meet again in step.
 LOCK=""
+lock_alone() {
+  local f n=0
+  for f in "$1"/owner.*; do n=$(( n + 1 )); done
+  [ "$n" -eq 1 ] && [ -e "$1/owner.$$" ]
+}
 lock_take() {
-  local lock="$LOCK_DIR/$1.lock" waited=0 o pid
+  local lock="$LOCK_DIR/$1.lock" waited=0 o pid j
   ( umask 077; mkdir -p "$LOCK_DIR" ) 2>/dev/null
   while :; do
-    if mkdir "$lock" 2>/dev/null && : 2>/dev/null > "$lock/owner.$$"; then LOCK="$lock"; return 0; fi
+    if mkdir "$lock" 2>/dev/null && : 2>/dev/null > "$lock/owner.$$"; then
+      if lock_alone "$lock"; then LOCK="$lock"; return 0; fi
+      rm -f "$lock/owner.$$" 2>/dev/null; rmdir "$lock" 2>/dev/null
+      j=$(( RANDOM % 9 + 1 ))
+      sleep "0.$j"
+      waited=$(( waited + j ))
+    fi
     o="$(ls "$lock" 2>/dev/null | head -n 1)"
     pid="${o#owner.}"
     if [ -n "$o" ]; then
       case "$pid" in ''|*[!0-9]*) pid=0 ;; esac
       if [ "$pid" -eq 0 ] || ! kill -0 "$pid" 2>/dev/null; then
-        if mv "$lock/$o" "$lock/owner.$$" 2>/dev/null; then LOCK="$lock"; return 0; fi
+        if mv "$lock/$o" "$lock/owner.$$" 2>/dev/null; then
+          if lock_alone "$lock"; then LOCK="$lock"; return 0; fi
+          rm -f "$lock/owner.$$" 2>/dev/null
+        fi
         continue
       fi
     elif [ "$waited" -ge 10 ]; then

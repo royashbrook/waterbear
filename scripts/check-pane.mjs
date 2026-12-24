@@ -346,6 +346,33 @@ exec /bin/sleep "$@"
       check("lock: a lock held by a live pid returns 3 (busy) and nothing is typed",
         r.status === 3 && submitted().length === 0 && box() === "❯" && fs.existsSync(locks + "/wbt.lock/owner." + process.pid), { status: r.status, got: submitted(), box: box() });
     }
+    await reset();
+    {
+      // mkdir(2) is atomic; the exit status of mkdir(1) is not everywhere. uutils mkdir 0.10
+      // (Ubuntu 26.04) exits 0 when it loses the race, because the folder is there. this
+      // stub answers that way every time, so a lock that trusts the answer lets everyone in.
+      fs.writeFileSync(bin + "/mkdir", `#!/bin/sh
+/bin/mkdir "$@" 2>/dev/null && exit 0
+for a in "$@"; do last="$a"; done
+[ -d "$last" ]
+`, { mode: 0o755 });
+      const texts = ["liar one", "liar two", "liar three"];
+      const codes = await Promise.all(texts.map((t) => runPaneAsync(["wbt", t])));
+      fs.rmSync(bin + "/mkdir");
+      check("lock: a mkdir that says yes when the folder is already there still lets one writer in at a time",
+        codes.every((c) => c === 0) && JSON.stringify(submitted().sort()) === JSON.stringify([...texts].sort()) && !fs.existsSync(locks + "/wbt.lock"), { codes, got: submitted(), box: box() });
+    }
+    await reset();
+    {
+      // two owner files in one lock: a live owner, and one left by a writer that died. the
+      // dead one sorts first, and taking it over must not put a second writer in.
+      fs.mkdirSync(locks + "/wbt.lock", { recursive: true });
+      fs.writeFileSync(locks + "/wbt.lock/owner.0", "");
+      fs.writeFileSync(locks + "/wbt.lock/owner." + process.pid, "");
+      const r = runPane(["wbt", "must not appear"], { WB_PANE_LOCK_WAIT: "1" });
+      check("lock: a dead owner's file beside a live owner's is not a way in; 3 (busy), nothing typed",
+        r.status === 3 && submitted().length === 0 && box() === "❯" && fs.existsSync(locks + "/wbt.lock/owner." + process.pid), { status: r.status, got: submitted(), box: box() });
+    }
 
     // ---------------- the helper's other answers ----------------
     await reset();
