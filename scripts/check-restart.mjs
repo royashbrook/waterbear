@@ -14,8 +14,9 @@
 //   #48  --self on the body the caller is running inside: the caller's own turn is in
 //        flight by definition, so that check is skipped for it. a busy composer still
 //        refuses, and so does a turn in flight in any OTHER body. "the caller's body" is
-//        TMUX_PANE and nothing else: missing, unknown, or a session with a second pane or
-//        window is refused.
+//        TMUX_PANE and nothing else: missing or unknown is refused.
+//        every target, self or not, is one exact session name and one pane: a session with
+//        a second pane or window is refused before anything is read, and "oth" is not "other".
 //   #39  a client that is not named by its version (npm, brew): --list says the version is
 //        unknown and does not call it drift. a restart counts as back only for a process
 //        named like a client with a composer on screen that is still there after the settle
@@ -100,7 +101,7 @@ exec "$1" "$3"
     const bodies = {};
     const start = (name) => real("new-session", "-d", "-s", name, "-x", "80", "-y", "24",
       `/bin/sh '${T}/client.sh' '${ver}/${bodies[name].next}' '${bodies[name].screen}' '${bodies[name].life}'`);
-    const alive = (name) => real("has-session", "-t", "=" + name).status === 0;
+    const alive = (name) => real("has-session", "-t", "=" + name + ":").status === 0;
     const body = async (name, runs, screen = "idle", next = INSTALLED, nextScreen = "idle", nextLife = 600) => {
       bodies[name] = { next: runs, screen, life: 600 };
       if (alive(name)) real("kill-session", "-t", "=" + name);
@@ -109,7 +110,7 @@ exec "$1" "$3"
       fs.writeFileSync(T + "/jobs", Object.keys(bodies).join("\n") + "\n");
       for (let i = 0; i < 100 && !real("capture-pane", "-p", "-t", name).stdout.includes("for shortcuts"); i++) await sleep(50);
     };
-    const pane = (name, fmt) => real("list-panes", "-t", "=" + name, "-F", fmt).stdout.trim();
+    const pane = (name, fmt) => real("list-panes", "-s", "-t", "=" + name + ":", "-F", fmt).stdout.trim();
     const trail = (name) => { try { return fs.readFileSync(home + "/.claude/rc-restart-" + name, "utf8"); } catch { return ""; } };
 
     const up = real("new-session", "-d", "-s", "keeper", "sleep 600");   // keeps the server up between bodies
@@ -162,6 +163,35 @@ exec "$1" "$3"
       const rs = [await run(["other", "--self", "--dry-run"], { pane: null }), await run(["selfie", "--self", "--dry-run"], { pane: null })];
       check("#48 --self with TMUX set and no TMUX_PANE is refused (2): the caller's pane is not known, nothing is planned",
         rs.every((r) => r.status === 2 && /TMUX_PANE/.test(r.err) && !/would: kill/.test(r.out)), rs);
+    }
+    {
+      // ANOTHER body, split: its busy client is the first pane, an idle composer is the
+      // active one. the screen checks would read the idle pane and the kill would take the
+      // busy client. refused on every path, before anything is looked at or planned.
+      const extra = real("split-window", "-t", "other", "-P", "-F", "#{pane_id}", `/bin/sh '${T}/client.sh' '${ver}/node' idle 600`).stdout.trim();
+      for (let i = 0; i < 100 && !real("capture-pane", "-p", "-t", extra).stdout.includes("for shortcuts"); i++) await sleep(50);
+      const active = real("display-message", "-p", "-t", "=other:", "#{pane_id}").stdout.trim();
+      const rs = [
+        await run(["other", "--self", "--dry-run"], "selfie"),
+        await run(["other", "--dry-run"]),
+        await run(["other", "--self", "--dry-run"]),
+        await run(["other", "--rc", "--dry-run"]),
+        await run(["other"]),
+      ];
+      real("kill-pane", "-t", extra);
+      check("#48 a target whose ACTIVE pane is an idle second pane while its client is busy in the first is refused on every path (2): from another body with --self, from outside with and without it, with --rc, and for real",
+        extra !== "" && active === extra && rs.every((r) => r.status === 2 && /more than one pane/.test(r.err) && !/would:/.test(r.out)) && trail("other") === "", { active, extra, rs });
+    }
+    {
+      // launchd knows a body "oth" that has no session. tmux, asked for "oth", would hand
+      // back "other". an exact name must not.
+      for (let i = 0; i < 100 && !real("capture-pane", "-p", "-t", "=other:").stdout.includes("for shortcuts"); i++) await sleep(50);
+      fs.appendFileSync(T + "/jobs", "oth\n");
+      const r = await run(["oth", "--dry-run"]), l = await run(["--list"]);
+      const row = l.out.split("\n").find((x) => x.trim().startsWith("oth ")) || "";
+      fs.writeFileSync(T + "/jobs", Object.keys(bodies).join("\n") + "\n");
+      check("#48 a session named oth does not resolve to other: no session (1), nothing planned, and --list shows it as no session",
+        r.status === 1 && /no tmux session 'oth'/.test(r.err) && !/would:/.test(r.out) && /no session/.test(row) && /pid \?/.test(row), { r, row });
     }
     {
       real("split-window", "-d", "-t", "selfie", "sleep 600");
