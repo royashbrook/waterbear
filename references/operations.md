@@ -219,8 +219,16 @@ Rolling several bodies is the operator's loop, on purpose: restart one as the ca
 resume end to end, then the rest, and the body you are working from last (`--self`, and your
 current turn does not survive the kill). `--self` skips the in-flight check for that one body,
 since the turn in flight is the one running the command; its composer is still checked. Which
-body is yours is read from `TMUX_PANE`, and the session must be one window with one pane: with
-`TMUX_PANE` missing, or a second pane or window in the session, it refuses and kills nothing.
+body is yours is read from `TMUX_PANE`; with it missing, `--self` is refused.
+
+Every restart, `--self` or not, from inside tmux or outside, wants its target to be **one window
+with one pane**, named by its **exact** session name. tmux reads a session name as the first pane
+in one command and the active pane in another, and matches names by prefix, so a split session
+could have its idle pane checked and its busy client killed, and `oth` could land on `other`.
+The verb resolves the session by exact name to a single pane id before it reads, types or kills
+anything, and uses that id for all of it. A session with a second pane or window is refused
+(exit 2) from everywhere: close the extra panes and windows first. `--list` shows such a body
+as `more than one pane or window`.
 
 ## Taking a body down
 
