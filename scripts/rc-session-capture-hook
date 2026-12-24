@@ -76,6 +76,19 @@ decline() {
 # note file is named for the seat too, and the name is exactly what is in doubt.
 unverified() { printf 'rc-session-capture-hook: nothing recorded: %s\n' "$1" >&2; exit 0; }
 
+# Is the process with this pid above us? Proven by walking our own parents until we meet it.
+# A ps that cannot answer proves nothing, and "could not tell" is a no.
+descends_from() {
+  local want="$1" pid="$PPID" depth=0 ppid
+  while [ -n "$pid" ] && [ "$pid" -gt 1 ] && [ "$depth" -lt 24 ]; do
+    [ "$pid" = "$want" ] && return 0
+    ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    [ -n "$ppid" ] || return 1
+    pid="$ppid"; depth=$((depth + 1))
+  done
+  return 1
+}
+
 mine="$(nearest_claude_pid || true)"
 
 if [ -n "${TMUX_PANE:-}" ]; then
@@ -92,8 +105,10 @@ if [ -n "${TMUX_PANE:-}" ]; then
   sess="$(tmux display -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null || true)"
   [ -n "$sess" ] || unverified "tmux could not say which session pane $TMUX_PANE is in, so CLAUDE_RC_NAME=$name is unverified"
   [ "$sess" = "$name" ] || decline "tmux session \"$sess\" is not the seat's own session (CLAUDE_RC_NAME=$name)"
-  own="$(tmux show-environment -t "$TMUX_PANE" CLAUDE_RC_NAME 2>/dev/null || true)"
-  [ "$own" = "CLAUDE_RC_NAME=$name" ] || decline "CLAUDE_RC_NAME=$name is not in this tmux session's own environment (inherited from the server's global one)"
+  # a show-environment that FAILS has shown nothing: the name is not in the session's own
+  # environment (it came from the server's global one), or tmux could not say. unverified.
+  own="$(tmux show-environment -t "$TMUX_PANE" CLAUDE_RC_NAME 2>/dev/null)" || unverified "tmux did not show CLAUDE_RC_NAME in session \"$sess\"'s own environment, so CLAUDE_RC_NAME=$name is unverified (inherited from the server's global one?)"
+  [ "$own" = "CLAUDE_RC_NAME=$name" ] || decline "this tmux session's own environment holds another name ($own), not CLAUDE_RC_NAME=$name"
   pane_pid="$(tmux display -p -t "$TMUX_PANE" '#{pane_pid}' 2>/dev/null || true)"
   [ -n "$pane_pid" ] || unverified "tmux could not say which process pane $TMUX_PANE runs"
   if [ -n "$mine" ]; then
@@ -101,7 +116,11 @@ if [ -n "${TMUX_PANE:-}" ]; then
     # this hook is running inside the body, not being it.
     [ "$mine" = "$pane_pid" ] || decline "nested session (claude $mine is not the pane process $pane_pid)"
   else
-    [ "$(claude_ancestor_count)" -le 1 ] || decline "nested session (more than one claude ancestor, tmux could not confirm)"
+    # No process NAMED claude above us (the client may run under another name, or ps could
+    # not answer). An empty lookup used to count as "not nested" and the write went ahead,
+    # so a hook that could prove nothing about itself overwrote the seat's id. Inside a
+    # pane the proof has to be positive: the pane's process is one of our parents.
+    descends_from "$pane_pid" || unverified "could not show that this process descends from the pane's process ($pane_pid)"
   fi
 else
   # No tmux to ask. Depth is the only signal left, and it still catches the case

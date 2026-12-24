@@ -274,9 +274,12 @@ exec /bin/bash "$@"
 
   // ---------------- the capture hook ----------------
   // a session started in the pane by a process named claude, which fires the hook once
-  const fire = async (session, sessionEnv, sid, as = bin + "/claude") => {
+  // `deep` puts one more shell between the pane's process and the hook, as a client that
+  // runs its hooks through a shell does: the hook's own parent is then not the pane's process
+  const fire = async (session, sessionEnv, sid, as = bin + "/claude", deep = false) => {
+    const call = `CLAUDE_CODE_SESSION_ID=${sid} /bin/bash ${sh(sealed)} ${sh(hook)} </dev/null`;
     const done = `${T}/hook-${session}.done`;
-    fs.writeFileSync(`${T}/hook-${session}.sh`, `CLAUDE_CODE_SESSION_ID=${sid} /bin/bash ${sh(sealed)} ${sh(hook)} </dev/null\necho $? > ${sh(done)}\nsleep 600\n`);
+    fs.writeFileSync(`${T}/hook-${session}.sh`, `${deep ? `/bin/bash -c ${sh(call + "; exit $?")}` : call}\necho $? > ${sh(done)}\nsleep 600\n`);
     // by full path: only ever the stub
     real("new-session", "-d", "-s", session, ...sessionEnv, `exec ${sh(as)} ${sh(`${T}/hook-${session}.sh`)}`);
     for (const t0 = Date.now(); Date.now() - t0 < 15000 && !fs.existsSync(done); ) await sleep(50);
@@ -305,7 +308,7 @@ exec /bin/bash "$@"
     // everything about the NAME checks out, and ps cannot say what this process descends from
     fs.writeFileSync(idFile("seatp"), IDA + "\n"); fs.writeFileSync(idFile("seatp") + ".consumed", "pending\n");
     fs.writeFileSync(T + "/ps-dead", "");
-    const rc = await fire("seatp", ["-e", "CLAUDE_RC_NAME=seatp"], IDX);
+    const rc = await fire("seatp", ["-e", "CLAUDE_RC_NAME=seatp"], IDX, bin + "/claude", true);
     fs.rmSync(T + "/ps-dead");
     check("hook: the seat's own session, but nothing can show this process descends from the pane's: the id file and its note are left as they were",
       rc === "0" && read(idFile("seatp")) === IDA + "\n" && read(idFile("seatp") + ".consumed") === "pending\n",
@@ -313,7 +316,7 @@ exec /bin/bash "$@"
   }
   {
     // the positive match does not depend on the client being NAMED claude
-    const rc = await fire("seatv", ["-e", "CLAUDE_RC_NAME=seatv"], IDX, "/bin/bash");
+    const rc = await fire("seatv", ["-e", "CLAUDE_RC_NAME=seatv"], IDX, "/bin/bash", true);
     check("hook: a client under another process name, shown to be the pane's own process, records its id", rc === "0" && id(idFile("seatv")) === IDX, { rc, got: id(idFile("seatv")) });
   }
   {
