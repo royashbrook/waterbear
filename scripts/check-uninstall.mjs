@@ -116,6 +116,23 @@ try {
     check(`a name that is really a tmux target (${target}) does not reach the session work`, untouched("work"),
       { status: r.status, alive: alive("work"), plist: fs.existsSync(plistOf("work")), launchctl: launchctl(), out: (r.stdout + r.stderr).slice(0, 200) });
   }
+  for (const other of [" work", "work ", "wo rk"]) {
+    // work itself is absent: a session whose name differs only by a space must be left alone
+    fresh("work");
+    tmux("kill-session", "-t", "=work");
+    tmux("new-session", "-d", "-s", other, "/bin/sleep 600");
+    const r = run("work");
+    check(`with work absent, a session named "${other}" is not taken for it`, alive(other),
+      { status: r.status, sessions: tmux("list-sessions", "-F", "[#{session_name}]").stdout });
+  }
+  for (const other of [" work", "work "]) {
+    // both present: only the exact one goes
+    fresh("work");
+    tmux("new-session", "-d", "-s", other, "/bin/sleep 600");
+    const r = run("work");
+    check(`with work and "${other}" both up, only work is taken down`, r.status === 0 && !alive("work") && alive(other),
+      { status: r.status, sessions: tmux("list-sessions", "-F", "[#{session_name}]").stdout });
+  }
   for (const pair of [["--stop", "--forget"], ["--forget", "--stop"]]) {
     fresh("work");
     const r = run("work", ...pair);

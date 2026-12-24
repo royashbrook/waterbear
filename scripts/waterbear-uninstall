@@ -166,8 +166,11 @@ fi
 # window or pane of `work`. so the name must equal a listed session name, and the kill goes to
 # that session's id.
 SID=""
-# id first: an id has no space in it, so the rest of the line is the name, spaces and all.
-while read -r sid sname; do
+# id first: an id has no space in it, so everything after the first space is the name. the
+# whole line is read with no field splitting, so a space at either end of a name stays part of it.
+while IFS= read -r line; do
+  sid="${line%% *}"
+  sname="${line#* }"
   if [ "$sname" = "$NAME" ]; then SID="$sid"; fi
 done < <(tmux list-sessions -F '#{session_id} #{session_name}' 2>/dev/null || true)
 if [ -n "$SID" ]; then
