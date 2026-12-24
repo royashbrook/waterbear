@@ -11,20 +11,24 @@ to archive the window they are typing in as the fix. You do the whole repair you
 window, because for a normal user this window is the only window there is:
 
 1. say "found the problem, fixing it now", one line
-2. restart the body so it reloads the FULL transcript, your human's newest turns included:
-   `tmux kill-session -t <name>` (safe: you are the desktop process, not the tmux one; the guard
-   respawns the body onto the complete file within ~30s)
-3. verify, never assume: the respawned body's process shows `--resume <the tip id>`, and
+2. CHECK THE IDS FIRST, before anything is restarted. This window's conversation is
+   `$CLAUDE_CODE_SESSION_ID`. The body's is the id its process was started on (`--resume <id>` in
+   its process line); `waterbear doctor <name>` shows the id its file records. Same id: you are a
+   window of the conversation the body runs. Different id: you are not, whatever the title says
+   (a compact may have rolled the conversation, or this is another body's name).
+3. restart the body THROUGH THE INSTALLER, from this window, for that name
+   (`CLAUDE_RC_NAME=<name> waterbear install`). Never `tmux kill-session`: a raw kill checks
+   nothing, and the installer checks exactly what step 2 asked. With the same id it restarts the
+   body so it reloads the FULL transcript, your human's newest turns included, and the guard
+   brings it back within ~30s. If it REFUSES it says why, and it is step 2's answer (the ids differ): do not retry here and do not work
+   around it. Have the body run the installer itself (tell it to, at its remote-control entry,
+   or `tmux attach -t <name>`); it follows the chain and restarts itself onto the newest id.
+4. verify, never assume: the respawned body's process shows `--resume <the id you expect>`, and
    `waterbear doctor <name>` is green
-   This step is for a window on the SAME conversation id the body is running (the installer does
-   the same restart for you there). If this window is on a NEWER id, because a compact rolled the
-   conversation, do not kill anything from here: the installer refuses in this window, and the
-   repair is to have the body run the installer itself, at its remote-control entry or in
-   `tmux attach -t <name>`. It follows the chain and restarts itself onto the newest id.
-4. then your LAST message in this window is the handoff, and it is the fix's final act:
+5. then your LAST message in this window is the handoff, and it is the fix's final act:
    "done. i am durable now. talk to me at the <entry name> chat (it is the one on your phone),
    this window is retired and will go stale. nothing needs archiving, you can just leave it."
-5. archiving the retired window is OPTIONAL COSMETIC, offer it only as "if the extra entry bothers
+6. archiving the retired window is OPTIONAL COSMETIC, offer it only as "if the extra entry bothers
    you", never as a required step.
 
 Why the handoff message matters more than any mechanism: the body only reads the transcript when it
