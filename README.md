@@ -319,6 +319,31 @@ at all. Without this, re-running the installer from inside a leaked-into session
 session's title, wake prompt, and directory into this body's plist. `--print-config` shows the
 outcome of the whole resolution without touching anything.
 
+The same holds one level in. Inside a body, the session's own environment carries that body's
+values, put there by its guard. Run the installer there for a **different** body (only
+`CLAUDE_RC_NAME` changed) and every value that equals the session's is the caller's identity, not the
+target's: it is ignored and named on stderr, the target's own plist fills the slot, and the caller's
+conversation is not pinned (`--pin` forces it). A value that differs from the caller's still wins.
+
+And the installer restarts a running body only when that body is the caller's own: the command runs
+inside its session, or in a window of the very conversation it is running. Against any other live
+body (the recorded id differs from what it runs, the conversation has a newer tip, or the command
+runs in a desktop window) it refuses, exits non-zero and writes nothing: every check runs before
+the id file, the plist or the guard is touched. The body is looked at again at the moment of the
+restart, and `--defer` restarts nothing.
+
+One case that used to work from anywhere now has one place to run it. When a compact rolled the
+conversation to a new id, a window on the NEW id is not the conversation the body is running, so
+the installer refuses there. The repair is to run it **from the body itself**:
+
+1. reach the body: its remote-control entry on your phone or the desktop, or `tmux attach -t <name>`
+2. have it run the installer there (tell it "waterbear yourself", or run `waterbear install` in
+   its shell)
+3. it follows the chain to the newest conversation, says so, and restarts itself onto it a few
+   seconds later. `waterbear doctor <name>` then shows the new id.
+
+A window still on the OLD id (the one the body runs) can run it too.
+
 ## network recovery
 
 Remote control registers when the process starts and rides a persistent connection. A **sustained**
@@ -371,8 +396,10 @@ broke was acquired at process start and can't be re-acquired in-process:
 - **the CLI is stale** (a respawn comes up on the newer installed version, so restart doubles as the
   upgrade path).
 
-The fix in all of these is the same: kill the session and let the guard resume it. A respawn is ~15s
-and comes back mid-thread as the same session. Before you pull the pin:
+The fix in all of these is the same: restart the body and let the guard resume it. A respawn is ~15s
+and comes back mid-thread as the same session. Do it with the restart script, not a raw
+`tmux kill-session`: a raw kill checks nothing, and the script checks which session and which pane
+it is about to act on. Before you pull the pin:
 
 1. **Confirm the id file points at THIS session.** `~/.claude/rc-session-<name>` should hold the
    current session id and the tmux pane's pid should be your own `claude` process. A wrong id resumes
@@ -380,14 +407,18 @@ and comes back mid-thread as the same session. Before you pull the pin:
 2. **Flush first.** A respawn is a fresh context load, not a guarantee: commit and push anything you
    care about (a clean `git status` in every repo you touched), because resume replays the transcript
    but a fresh-fallback does not.
-3. **Kill the tmux session, not just the pid:** `tmux kill-session -t <name>`. That's the exact
-   condition the guard's loop watches, so there's no window where the pane is dead but the guard is
-   still looping.
-4. Then launchd re-runs the guard, which resumes the pinned id and types the wake.
+3. **Restart through the script:** `scripts/waterbear-restart <name>` (`--self` from inside the
+   body, `--rc` when remote control is what dropped, `--why "…"` to leave the body the reason). It
+   takes the exact session name, refuses a session with more than one pane or window, a busy
+   composer or a turn in flight, and kills only the client in that one pane, never the guard. A
+   refusal says why; clear what it names and run it again, do not go around it with a raw kill.
+   When the id is what is wrong (step 1), re-run the installer instead: it restarts a body only
+   for a caller it can show is that body, and refuses otherwise.
+4. Then the guard brings the session back, resumes the pinned id and types the wake.
 
 Two safety properties make this safe to do on purpose: the resume id is **consumed before use** (a bad
 id falls through to a fresh start instead of crashlooping), and the crashloop backoff needs **4
-launches in 120s** before it trips, so a single deliberate kill never does.
+launches in 120s** before it trips, so a single deliberate restart never does.
 
 ## the wake re-sends queued input
 
@@ -485,8 +516,11 @@ real conversation is orphaned on disk with nothing naming it.
 
 The capture hook therefore establishes identity by POSITION, not by the inherited label: the body is
 the process tmux started in the pane, and a session whose nearest `claude` ancestor is anything else
-is running *inside* the body rather than *being* it, so it keeps its hands off the file. When it
-declines it records why in `~/.claude/rc-session-<name>.declined`.
+is running *inside* the body rather than *being* it, so it keeps its hands off the file. The label
+also has to be the session's own: the tmux session must be named for the seat and carry
+`CLAUDE_RC_NAME` in its own environment, as a guard-started body does. A `claude` started by hand in
+another tmux session inherits the name from the server's global environment and is not the seat.
+When the hook declines it records why in `~/.claude/rc-session-<name>.declined`.
 
 Because this is a failure that looks exactly like success, check it rather than trust it:
 
@@ -497,7 +531,12 @@ scripts/waterbear-doctor max sam   # named ones
 
 It does not ask whether the file exists. It asks whether the id names a transcript on disk, and
 whether that transcript is the size and age of real work. A pointer at a 60 KB file last touched
-three days ago is a pointer at the wrong thing.
+three days ago is a pointer at the wrong thing. It also asks where the transcript lives: one that
+does not look like it is under the body's own folder (the `CLAUDE_RC_DIR` in its plist) is flagged
+`WRONG FOLDER`. That check is a heuristic and says so: it compares folder names with every
+character that is not a letter or digit read as `-`, so a moved or linked directory can trip it
+and two directories can fold to one name. It tells you where the transcript is, not who wrote the
+id; another session's id landing in this body's file is one way to get there.
 
 The other check that looks like success while failing: `claude update` leaves every running body
 on the old binary. `scripts/waterbear-restart --list` shows the drift and

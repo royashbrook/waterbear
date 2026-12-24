@@ -86,6 +86,38 @@ for name in "${names[@]}"; do
     t="$(printf '%s\n' "$matches" | while IFS= read -r m; do printf '%s %s\n' "$(wc -c < "$m" | tr -d ' ')" "$m"; done | sort -rn | head -1 | cut -d' ' -f2-)"
   fi
 
+  # THE FOLDER CHECK (#51). `claude --resume` only finds a conversation inside the project
+  # folder of the directory it is started in, so an id file is only good if its transcript
+  # sits under the body's OWN folder. An id that names a real, large, warm transcript in
+  # another folder passes every check here and is still the wrong conversation: it is what
+  # is left when another session wrote its id into this seat's file. The body's folder is
+  # the CLAUDE_RC_DIR in its plist; a body with no plist is not checked.
+  #
+  # THIS IS A HEURISTIC, and the output says so. The client names a project folder after
+  # the directory with some characters folded to "-"; which ones is not something this
+  # script can know for certain, so both sides are compared with EVERY character that is
+  # not a letter or a digit read as "-". Two different directories can fold to one name
+  # (a miss), and a body whose directory was moved or reached through a link can differ
+  # (a false flag). It says where the transcript is; it is not proof of who wrote the id.
+  fold() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+  for pl in "$HOME/Library/LaunchAgents"/com.*.claude-rc."$name".plist; do
+    [ -f "$pl" ] || continue
+    bdir="$(plutil -extract EnvironmentVariables.CLAUDE_RC_DIR raw "$pl" 2>/dev/null || true)"
+    [ -n "$bdir" ] || continue
+    tdir="$(basename "$(dirname "$t")")"
+    phys="$(cd "$bdir" 2>/dev/null && pwd -P || true)"
+    if [ "$(fold "$tdir")" != "$(fold "$bdir")" ] && { [ -z "$phys" ] || [ "$(fold "$tdir")" != "$(fold "$phys")" ]; }; then
+      printf '%-14s WRONG FOLDER (by name, a heuristic): %s… is a transcript in %s,\n' "$name" "${sid:0:8}" "$tdir"
+      printf '%-14s   which does not look like the project folder of this body (it runs in %s).\n' "" "$bdir"
+      echo "      if that is right, a restart would not resume this body's conversation. one way"
+      echo "      it happens: another session's id was written into this body's id file. this"
+      echo "      check compares folder names; it cannot say who wrote the id, and a moved or"
+      echo "      linked directory can trip it. compare with the running body before changing"
+      echo "      anything: its process shows the id it was started on (--resume <id>)."
+      rc=1
+    fi
+  done
+
   kb=$(( $(wc -c < "$t") / 1024 ))
   min=$(( ( $(date +%s) - $(stat -f %m "$t" 2>/dev/null || echo 0) ) / 60 ))
 
@@ -183,8 +215,10 @@ LAG_PY
       if [ -n "$lag" ]; then
         printf '                 BODY MEMORY IS ~%s MINUTES BEHIND: another surface wrote the transcript\n' "$lag"
         printf '                 after this body last loaded it. the id is right, the memory is not.\n'
-        printf '                 fix: restart the body (tmux kill-session -t %s; the guard respawns\n' "$name"
-        printf '                 it onto the complete file).\n'
+        printf '                 fix: restart the body so it reloads the complete file:\n'
+        printf '                 waterbear-restart %s   (or re-run the installer from a window of this\n' "$name"
+        printf '                 conversation). not a raw tmux kill-session: both of those check which\n'
+        printf '                 body they are about to restart, and a raw kill checks nothing.\n'
         rc=1
       fi
     fi
