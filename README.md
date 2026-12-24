@@ -258,13 +258,19 @@ start on the next respawn.
 After launch, everything that types a line into the session goes through one helper,
 `scripts/waterbear-pane <session> '<text>'` (the installer puts a copy beside the guard, and
 `waterbear-selfcmd` and `waterbear-restart` call it too). it takes a per-session lock so two writers
-never share a line, types only into an empty composer, strips control characters down to one line,
-then looks again and presses Enter only if the composer holds exactly its own text. so a doorbell ring
-never lands on a draft you are writing, and a draft you start mid-ring is never submitted for you.
-a script of your own that types into a body should call it rather than `tmux send-keys`. it exits 0
-only when the line was submitted: 1 the composer holds other text, 2 no composer on screen, 3 another
-writer holds the lock, 4 typed but the composer then held something else (Enter not pressed), 5 tmux
-failed. `waterbear-pane --state <session>` only looks. re-run the installer once to pick this up; a
+that both use it take turns, pins the pane it was pointed at, types only into an empty composer,
+strips control characters down to one line, then looks again and presses Enter only if the composer
+holds exactly its own text. what that buys: a ring is not typed onto a draft it can see, and a draft
+you start while a ring is being typed is left in the box, unsubmitted, with the ring beside it. what
+it does not buy: the box is checked twice, not held, so a key you press in that same pane in the few
+milliseconds between the second look and the Enter can still go out with the ring. a script of your
+own that types into a body should call it rather than `tmux send-keys`. it exits 0 only when the line
+was submitted: 1 the composer holds other text, 2 no composer on screen, 3 another writer holds the
+lock, 4 typed but the composer then held something else (Enter not pressed), 5 tmux failed.
+`waterbear-pane --state <session>` only looks. a ring that keeps being deferred gets one line in the
+guard's log when that starts and one when it is delivered. menu keys (the wake at first launch,
+restart's `/rc` menu, `selfcmd --keys`) do not go through it: it types text into a composer, nothing
+else. re-run the installer once to pick this up; a
 guard that is already running keeps its old code until its next start.
 
 ## environment
