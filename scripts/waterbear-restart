@@ -36,7 +36,10 @@ if [ -z "$NAME" ] && [ "$LIST" -ne 1 ]; then
 usage: waterbear-restart <name> [--rc] [--why "…"] [--self] [--dry-run]
        waterbear-restart --list
 
-  <name>     restart one body: idle-gate, kill its client (never the guard), then verify the
+  <name>     the exact session name. the session must be one window with one pane: with a
+             second pane or window nothing says which one holds the client, so it is
+             refused (exit 2) before anything is read, typed or killed.
+             restart one body: idle-gate, kill its client (never the guard), then verify the
              guard brought it back on the installed binary with remote control registered.
              refuses a busy composer or an in-flight turn; come back to it.
   --rc       reset remote control on the way: disconnect the current registration first, so
@@ -48,7 +51,9 @@ usage: waterbear-restart <name> [--rc] [--why "…"] [--self] [--dry-run]
              registration the transcript holds, so this is the one order that keeps the title.
   --list     the drift report: every body, running client version vs installed binary.
   --self     allow restarting the body you are running inside (this shell dies mid-command;
-             the guard resumes the conversation, your current turn does not survive).
+             the guard resumes the conversation, your current turn does not survive). the
+             in-flight check is skipped for that body only: the turn in flight is yours.
+             which body is yours is read from TMUX_PANE; without it, --self is refused.
   --why "…"  the reason, left for the body. every restart writes one line to
              ~/.claude/rc-restart-<name> (who, when, why) and the guard prefixes it to the wake,
              so the resumed body knows it was restarted on purpose instead of hunting a crash.
@@ -66,11 +71,27 @@ USER_NAME="$(id -un)"
 INSTALLED="$(claude --version 2>/dev/null | awk '{print $1}')"
 
 bodies() { launchctl list 2>/dev/null | sed -n "s/.*com\.${USER_NAME}\.claude-rc\.//p"; }
-pane_pid() { tmux list-panes -t "$1" -F '#{pane_pid}' 2>/dev/null | head -1; }
+# ONE PANE, NAMED ONCE (#48). a session name given to tmux means two different things: its
+# FIRST pane to list-panes, its ACTIVE pane to capture-pane and send-keys, and tmux matches
+# the name by prefix, so "oth" finds "other". a body is therefore resolved here and only
+# here: target_panes lists every pane of the session with EXACTLY that name, a target must
+# be one window with one pane, and every look, key and kill after that names
+# the pane id ($TARGET), never the session. the form is "=name:" with the colon: tmux 3.8a
+# still prefix-matches a bare "=name" handed to list-panes.
+target_panes() { tmux list-panes -s -t "=$1:" -F '#{pane_id}' 2>/dev/null; }
+one_pane() { case "$1" in %[0-9]*) case "$1" in *[!%0-9]*) return 1 ;; esac; return 0 ;; esac; return 1; }
+pane_pid() { tmux display-message -p -t "$1" '#{pane_pid}' 2>/dev/null; }
 # pane_current_command IS the version only because the native installer names the binary by
 # version (~/.local/share/claude/versions/2.1.257 runs as process name "2.1.257"). an npm or
-# brew install reports "node"/"claude" here and every body reads as DRIFT (tracked in #39).
-pane_ver() { tmux list-panes -t "$1" -F '#{pane_current_command}' 2>/dev/null | head -1; }
+# brew install reports "node"/"claude" here, which says nothing about the version (#39). so
+# a name that is not version-shaped is never compared: --list prints the version as unknown
+# and does not call it drift, and bounce() has to recognise that body some other way.
+pane_ver() { tmux display-message -p -t "$1" '#{pane_current_command}' 2>/dev/null; }
+is_ver() { case "$1" in [0-9]*.[0-9]*) return 0 ;; *) return 1 ;; esac; }
+# is $1 a name a non-native client runs under? node (npm), claude (brew), or the very name
+# this body ran under before the kill ($2: a wrapper, another runtime). any other name is
+# something else sitting in the pane: a shell, a wrapper that never got to the client.
+is_client() { case "$1" in "") return 1 ;; node|claude) return 0 ;; esac; [ "$1" = "$2" ]; }
 
 # the composer rule and every keystroke that types text live in waterbear-pane (one copy,
 # one lock per body). "Press up to edit queued messages", the placeholder for an empty
@@ -78,10 +99,13 @@ pane_ver() { tmux list-panes -t "$1" -F '#{pane_current_command}' 2>/dev/null | 
 # turn-state check below still refuses to kill mid-turn.
 PANE="$(dirname "$0")/waterbear-pane"
 composer_idle() { "$PANE" --state "$1" >/dev/null 2>&1; }
+# a composer is on screen, empty (0) or not (1): the client has drawn its own screen
+composer_shown() { "$PANE" --state "$1" >/dev/null 2>&1; [ $? -le 1 ]; }
+rc_seen()        { tmux capture-pane -p -t "$1" 2>/dev/null | grep -q 'remote-control is active' || [ -n "$(rc_url "$1")" ]; }
 turn_in_flight() { tmux capture-pane -p -t "$1" 2>/dev/null | grep -q 'esc to interrupt'; }
 rc_failed()      { tmux capture-pane -p -t "$1" 2>/dev/null | grep -v '^$' | tail -3 | grep -q '/rc failed'; }
 rc_url()         { tmux capture-pane -p -t "$1" 2>/dev/null | grep -oE 'https://claude\.ai/code/session_[A-Za-z0-9]+' | tail -1; }
-wait_for_text()  { # $1 = session, $2 = grep pattern, $3 = seconds. returns 1 on timeout.
+wait_for_text()  { # $1 = pane id, $2 = grep pattern, $3 = seconds. returns 1 on timeout.
   local i=0
   while [ "$i" -lt "$3" ]; do
     tmux capture-pane -p -t "$1" 2>/dev/null | grep -q "$2" && return 0
@@ -98,29 +122,29 @@ wait_for_text()  { # $1 = session, $2 = grep pattern, $3 = seconds. returns 1 on
 rc_reset() {
   [ "$DRY" -eq 1 ] && { echo "  would: open /rc in '$NAME', choose Disconnect, confirm 'Remote Control disconnected' on screen"; return 0; }
   echo "  /rc menu -> Disconnect"
-  if ! "$PANE" "$NAME" '/rc'; then
+  if ! "$PANE" "$TARGET" '/rc'; then
     echo "waterbear-restart: could not type /rc into '$NAME' (see the line above). nothing was disconnected." >&2
     return 1
   fi
-  if ! wait_for_text "$NAME" 'Disconnect this session' 20; then
+  if ! wait_for_text "$TARGET" 'Disconnect this session' 20; then
     echo "waterbear-restart: '$NAME' did not show the /rc menu within 20s. clear its composer (Esc) and retry." >&2
     return 1
   fi
   # the menu prints the CURRENT registration's url, which is the only reliable place to read it:
   # on an idle body the launch-time line scrolled off the visible pane long ago. read it here,
   # while the menu is up, so the changed-url gate after the bounce compares against something real.
-  old_url="$(rc_url "$NAME")"
+  old_url="$(rc_url "$TARGET")"
   if [ -z "$old_url" ]; then
     echo "waterbear-restart: /rc menu is up in '$NAME' but shows no session url; not disconnecting blind. read the pane." >&2
-    tmux send-keys -t "$NAME" Escape
+    tmux send-keys -t "$TARGET" Escape
     return 1
   fi
   echo "  current registration: $old_url"
   # NOT through waterbear-pane: menu navigation (Up Up Enter here, Escape above) is keys for
   # a menu, and the helper only types text into a composer.
   # menu order: Disconnect this session / Show QR code / Continue (cursor starts on Continue)
-  tmux send-keys -t "$NAME" Up Up; sleep 1; tmux send-keys -t "$NAME" Enter
-  if ! wait_for_text "$NAME" 'Remote Control disconnected' 10; then
+  tmux send-keys -t "$TARGET" Up Up; sleep 1; tmux send-keys -t "$TARGET" Enter
+  if ! wait_for_text "$TARGET" 'Remote Control disconnected' 10; then
     echo "waterbear-restart: chose Disconnect in '$NAME' but the client never confirmed. read the pane before going on." >&2
     return 1
   fi
@@ -139,35 +163,83 @@ body_model() {
 if [ "$LIST" -eq 1 ]; then
   echo "installed binary: ${INSTALLED:-unknown}"
   for b in $(bodies); do
-    v="$(pane_ver "$b")"; p="$(pane_pid "$b")"; m="$(body_model "$b")"
+    t="$(target_panes "$b")"; v=""; p=""; m="$(body_model "$b")"
     state=idle
-    if ! tmux has-session -t "$b" 2>/dev/null; then state="no session"
-    elif turn_in_flight "$b"; then state="turn in flight"
-    elif ! composer_idle "$b"; then state="composer busy"; fi
-    flag=""; [ -n "$v" ] && [ "$v" != "$INSTALLED" ] && flag="  DRIFT"
-    rc_failed "$b" && flag="$flag  RC-FAILED"
+    if [ -z "$t" ]; then state="no session"
+    elif ! one_pane "$t"; then state="more than one pane or window (restart refuses it)"; t=""
+    else
+      v="$(pane_ver "$t")"; p="$(pane_pid "$t")"
+      if turn_in_flight "$t"; then state="turn in flight"
+      elif ! composer_idle "$t"; then state="composer busy"; fi
+    fi
+    flag=""
+    if [ -n "$v" ] && ! is_ver "$v"; then v=unknown; flag="  (non-native install, version not readable)"
+    elif [ -n "$v" ] && [ "$v" != "$INSTALLED" ]; then flag="  DRIFT"; fi
+    [ -n "$t" ] && rc_failed "$t" && flag="$flag  RC-FAILED"
     printf '  %-10s pid %-6s running %-10s %-18s %s%s\n' "$b" "${p:-?}" "${v:-?}" "${m:-?}" "$state" "$flag"
   done
   exit 0
 fi
 
 # refuse self unless deliberate: killing your own client ends this shell and the turn it is in.
-if [ -n "${TMUX:-}" ] && [ "$FORCE_SELF" -ne 1 ]; then
-  MY_SESSION="$(tmux display -p '#{session_name}' 2>/dev/null || echo '')"
-  if [ "$MY_SESSION" = "$NAME" ]; then
-    echo "refusing: '$NAME' is the session you are running inside. pass --self if you mean it." >&2
+#
+# WHICH body is "the one you are inside" is answered by TMUX_PANE and nothing else: tmux
+# sets it in every pane, and asked about that exact pane it names one session. asked with no
+# pane, tmux answers with whichever session it likes best, which is a guess. the guess is
+# still good enough to REFUSE on (no --self), and is never enough to let --self through.
+# whether the target is one window with one pane is checked below, for every target.
+IS_SELF=0
+if [ -n "${TMUX:-}" ]; then
+  if [ -n "${TMUX_PANE:-}" ]; then
+    MY_SESSION="$(tmux display -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null || echo '')"
+  else
+    MY_SESSION="$(tmux display -p '#{session_name}' 2>/dev/null || echo '')"
+  fi
+  if [ "$FORCE_SELF" -ne 1 ]; then
+    if [ "$MY_SESSION" = "$NAME" ]; then
+      echo "refusing: '$NAME' is the session you are running inside. pass --self if you mean it." >&2
+      exit 2
+    fi
+  elif [ -z "${TMUX_PANE:-}" ]; then
+    echo "refusing: --self inside tmux needs TMUX_PANE to say which pane you are in, and it is not set. nothing was killed." >&2
     exit 2
+  elif [ -z "$MY_SESSION" ]; then
+    echo "refusing: --self, but TMUX_PANE ($TMUX_PANE) names no pane tmux knows. nothing was killed." >&2
+    exit 2
+  elif [ "$MY_SESSION" = "$NAME" ]; then
+    IS_SELF=1
   fi
 fi
 
 launchctl list "com.${USER_NAME}.claude-rc.${NAME}" >/dev/null 2>&1 || {
   echo "waterbear-restart: no guard loaded for '$NAME' (launchctl knows no com.${USER_NAME}.claude-rc.${NAME})" >&2; exit 1; }
-tmux has-session -t "$NAME" 2>/dev/null || {
+# the target, resolved once, before anything is looked at, typed or killed.
+TARGET="$(target_panes "$NAME")"
+[ -n "$TARGET" ] || {
   echo "waterbear-restart: guard is loaded but no tmux session '$NAME'; nothing to restart, the guard should be respawning it" >&2; exit 1; }
+if ! one_pane "$TARGET"; then
+  echo "refusing: session '$NAME' has more than one pane or window ($(echo $TARGET)). which of them holds the client cannot be told from here, so nothing was read, typed or killed. close the extra panes and windows, then retry." >&2
+  exit 2
+fi
+if [ "$IS_SELF" -eq 1 ] && [ "$TARGET" != "$TMUX_PANE" ]; then
+  echo "refusing: --self, but the pane of '$NAME' ($TARGET) is not the pane you are in ($TMUX_PANE). nothing was killed." >&2
+  exit 2
+fi
 
-bounce() { # kill the client, wait for a NEW pid on the INSTALLED version. returns 1 on timeout.
-  local old new ver i
-  old="$(pane_pid "$NAME")"
+# kill the client, wait for a NEW pid on the INSTALLED version. returns 1 on timeout.
+# a client that was not named by its version before the kill (#39) cannot show one after it
+# either, and a new pid alone proves nothing: anything the guard put in the pane has one.
+# that body counts as back only when the new process runs under a client name (is_client)
+# AND has drawn a composer. BACK_PID and BACK_NAME record what was seen, for survived().
+# what this does NOT establish is the version: UP says so.
+# a body that WAS named by its version is held to the installed one, as before, so the
+# shell tmux starts the client through is never taken for a non-native client.
+UP="on $INSTALLED"
+BACK_PID=""; BACK_NAME=""
+bounce() {
+  local old oldver new ver i tp
+  old="$(pane_pid "$TARGET")"; oldver="$(pane_ver "$TARGET")"
+  [ -n "$old" ] || { echo "waterbear-restart: pane $TARGET of '$NAME' is gone; nothing was killed" >&2; return 1; }
   [ "$DRY" -eq 1 ] && { echo "  would: write ~/.claude/rc-restart-${NAME}: ${WHY}"; echo "  would: kill $old (the client in tmux pane '$NAME'), then wait for the guard's respawn"; return 0; }
   # leave the trail BEFORE the kill: the body that comes back reads it in its wake (guard side),
   # and a kill that leaves no reason behind is indistinguishable from a crash to the one it hit.
@@ -182,26 +254,47 @@ bounce() { # kill the client, wait for a NEW pid on the INSTALLED version. retur
   i=0
   while [ "$i" -lt 30 ]; do
     sleep 3; i=$((i+1))
-    new="$(pane_pid "$NAME")"; ver="$(pane_ver "$NAME")"
-    if [ -n "$new" ] && [ "$new" != "$old" ] && [ "$ver" = "$INSTALLED" ]; then
-      echo "  back: pid $old -> $new, running $ver"
-      return 0
+    # the guard brings the body back as a NEW session, so a new pane id: resolve it the
+    # same way, by exact name and only as one pane, and bind everything after to it.
+    tp="$(target_panes "$NAME")"; new=""; ver=""
+    if one_pane "$tp"; then new="$(pane_pid "$tp")"; ver="$(pane_ver "$tp")"; fi
+    if [ -n "$new" ] && [ "$new" != "$old" ]; then
+      if [ "$ver" = "$INSTALLED" ]; then
+        TARGET="$tp"
+        echo "  back: pid $old -> $new, running $ver"
+        return 0
+      elif ! is_ver "$oldver" && is_client "$ver" "$oldver" && composer_shown "$tp"; then
+        TARGET="$tp"
+        UP="with its version unknown (non-native install, the client is not named by its version)"
+        BACK_PID="$new"; BACK_NAME="$ver"
+        echo "  back: pid $old -> $new, a client named '$ver' with its composer on screen, version unknown (non-native install)"
+        return 0
+      fi
     fi
   done
+  if ! is_ver "$oldver"; then
+    echo "waterbear-restart: killed $old but no client came back in '$NAME' within 90s: that takes a new pid, a process named like the client (node, claude, or '$oldver' as before), and its composer on screen. the pane now holds pid ${new:-none} running '${ver:-nothing}'. read the pane and the guard before reloading anything: launchctl print gui/$(id -u)/com.${USER_NAME}.claude-rc.${NAME}" >&2
+    return 1
+  fi
   echo "waterbear-restart: killed $old but no new pane on $INSTALLED after 90s. read the guard before reloading anything: launchctl print gui/$(id -u)/com.${USER_NAME}.claude-rc.${NAME}" >&2
   return 1
 }
 
 # idle gate. a busy composer holds unsent text the kill would eat; an in-flight turn is work
 # the kill would lose. both are the operator's call, so refuse rather than --force.
-if turn_in_flight "$NAME"; then
+# the one exception (#48): --self on the body this command runs inside. the turn in flight
+# there is the caller's own, the one that ran this, and --self already says it does not
+# survive. only the turn check is skipped, and only for that body: its composer is still
+# checked, and --self aimed at any other body skips nothing.
+if { [ "$IS_SELF" -ne 1 ] || [ "$FORCE_SELF" -ne 1 ]; } && turn_in_flight "$TARGET"; then
   echo "waterbear-restart: '$NAME' has a turn in flight (esc to interrupt on screen). retry when it settles." >&2; exit 3
 fi
-if ! composer_idle "$NAME"; then
+if ! composer_idle "$TARGET"; then
   echo "waterbear-restart: '$NAME' composer holds input (or the pane is unreadable). handle by hand, retry after." >&2; exit 3
 fi
 
-was="$(pane_ver "$NAME")"
+was="$(pane_ver "$TARGET")"
+[ -n "$was" ] && ! is_ver "$was" && was="unknown (non-native install)"
 if [ -z "$WHY" ]; then
   if [ "$RC_RESET" -eq 1 ]; then WHY="reset remote-control registration"; else WHY="roll onto installed binary ${INSTALLED:-?}"; fi
 fi
@@ -217,19 +310,37 @@ bounce || exit 1
 # registration fails (it does during a desktop-app update window: "/rc failed" in the status
 # bar), and a body without rc is invisible from every remote surface. one automatic re-bounce
 # covers the common case; a second failure is a real finding, stop and read.
+#
+# a non-native body was recognised by a name and a composer, which is weaker than a binary
+# named by its version, so it is looked at again after the settle wait: the same pid, still
+# under a client name. a client that started and died is not "back".
+survived() {
+  local pid name
+  pid="$(pane_pid "$TARGET")"; name="$(pane_ver "$TARGET")"
+  if [ -z "$BACK_PID" ]; then
+    [ -n "$pid" ] && return 0
+    echo "waterbear-restart: '$NAME' came back in pane $TARGET but that pane was gone again after the 10s settle wait. read /tmp/com.${USER_NAME}.claude-rc.${NAME}.err" >&2
+    return 1
+  fi
+  [ "$pid" = "$BACK_PID" ] && is_client "$name" "$BACK_NAME" && return 0
+  echo "waterbear-restart: '$NAME' came back as pid $BACK_PID ('$BACK_NAME') but did not survive the 10s settle wait: the pane now holds pid ${pid:-none} running '${name:-nothing}'. read the pane and /tmp/com.${USER_NAME}.claude-rc.${NAME}.err" >&2
+  return 1
+}
 sleep 10
-if rc_failed "$NAME"; then
+survived || exit 1
+if rc_failed "$TARGET"; then
   echo "  remote control did not register on the way up, bouncing once more"
   bounce || exit 1
   sleep 10
-  if rc_failed "$NAME"; then
-    echo "waterbear-restart: '$NAME' is up on $INSTALLED but remote control failed twice. type /rc in that session, or read /tmp/com.${USER_NAME}.claude-rc.${NAME}.err" >&2
+  survived || exit 1
+  if rc_failed "$TARGET"; then
+    echo "waterbear-restart: '$NAME' is up $UP but remote control failed twice. type /rc in that session, or read /tmp/com.${USER_NAME}.claude-rc.${NAME}.err" >&2
     exit 4
   fi
 fi
 if [ "$RC_RESET" -eq 1 ]; then
-  wait_for_text "$NAME" 'remote-control is active' 60 || true
-  new_url="$(rc_url "$NAME")"
+  wait_for_text "$TARGET" 'remote-control is active' 60 || true
+  new_url="$(rc_url "$TARGET")"
   if [ -n "$new_url" ] && [ -n "$old_url" ] && [ "$new_url" != "$old_url" ]; then
     echo "  remote control re-registered: $old_url -> $new_url"
   else
@@ -237,4 +348,14 @@ if [ "$RC_RESET" -eq 1 ]; then
     exit 5
   fi
 fi
-echo "waterbear-restart: $NAME is up on $INSTALLED with remote control registered, resuming its conversation."
+# a native body: the binary named by the installed version is running and the screen shows
+# no "/rc failed". a non-native body has neither a version nor that binary name to go on, so
+# "registered" is said only when the registration line itself is on screen, and otherwise
+# the line says what was seen and what was not checked.
+if [ -z "$BACK_PID" ]; then
+  echo "waterbear-restart: $NAME is up $UP with remote control registered, resuming its conversation."
+elif rc_seen "$TARGET"; then
+  echo "waterbear-restart: $NAME is up $UP, pid $BACK_PID, with remote control registered (its registration line is on screen), resuming its conversation."
+else
+  echo "waterbear-restart: $NAME came back: pid $BACK_PID, a client named '$BACK_NAME', composer on screen, still there after the settle wait. NOT verified: its version (non-native install) and its remote control registration (no '/rc failed' on screen, but no registration line either). check that it is reachable from a remote surface."
+fi

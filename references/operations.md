@@ -163,6 +163,23 @@ remote control actually registered. Registration can fail on the way up during a
 update window (`/rc failed` in the status bar) while the session itself resumes fine, so the verb
 re-bounces once for that and stops with a real finding if it fails twice.
 
+That version guarantee holds for a **native install only**. The running version is read from the
+name of the process in the pane, and that name is the version only because the native installer
+names the binary by it. An npm or brew install runs as `node` or `claude`, so for those bodies:
+
+- `--list` prints the running version as `unknown` with a note, and does not flag DRIFT. It
+  cannot tell you whether that body is behind; restart it if in doubt.
+- A restart is **not** checked against the installed version. What is checked instead: a new pid,
+  a process named like a client (`node`, `claude`, or the name the body ran under before the
+  kill), a composer drawn on screen, and, after the 10 second settle wait, the same pid still
+  there under a client name. A pane that comes back holding anything else, or a client that is
+  gone again after the wait, is a failure (exit 1).
+- The closing line says which of two things happened. `is up ... with remote control registered`
+  is printed only when the registration line itself is on screen. Otherwise it reads `came back
+  ... NOT verified` and names the two things it did not establish, the version and the
+  registration: no `/rc failed` on screen is not the same as a registration seen. Both exit 0,
+  so read the line, and check the body from a remote surface when it says not verified.
+
 A body the remote surfaces list but cannot reach ("unable to reach the computer" in the desktop
 app, while the session is idle and healthy in tmux) is a registration problem, and the cost of
 each fix is different, so take them in order. First a plain `scripts/waterbear-restart <name>`:
@@ -200,7 +217,18 @@ offset said so. "Sent a proof ring" is not a proof; the offset moving is.
 
 Rolling several bodies is the operator's loop, on purpose: restart one as the canary, watch it
 resume end to end, then the rest, and the body you are working from last (`--self`, and your
-current turn does not survive the kill).
+current turn does not survive the kill). `--self` skips the in-flight check for that one body,
+since the turn in flight is the one running the command; its composer is still checked. Which
+body is yours is read from `TMUX_PANE`; with it missing, `--self` is refused.
+
+Every restart, `--self` or not, from inside tmux or outside, wants its target to be **one window
+with one pane**, named by its **exact** session name. tmux reads a session name as the first pane
+in one command and the active pane in another, and matches names by prefix, so a split session
+could have its idle pane checked and its busy client killed, and `oth` could land on `other`.
+The verb resolves the session by exact name to a single pane id before it reads, types or kills
+anything, and uses that id for all of it. A session with a second pane or window is refused
+(exit 2) from everywhere: close the extra panes and windows first. `--list` shows such a body
+as `more than one pane or window`.
 
 ## Taking a body down
 
