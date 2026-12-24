@@ -75,7 +75,7 @@ const id = (f) => (read(f) ?? "").trim();
 // the caller's environment, built from nothing: this file may itself be run from inside a body
 const env = { PATH: bin, HOME: home, TMPDIR: T, SHELL: "/bin/sh", TERM: "xterm-256color" };
 // the plain tools the three scripts and the fixtures call. never one of the three stubbed names.
-const TOOLS = ["bash", "sh", "cat", "id", "tr", "head", "dirname", "basename", "plutil", "mkdir", "rm", "sed", "find", "cp", "chmod", "mv", "ps", "grep", "awk", "sleep", "date", "stat", "wc", "sort", "cut"];
+const TOOLS = ["bash", "sh", "cat", "id", "tr", "head", "dirname", "basename", "plutil", "mkdir", "rm", "sed", "find", "cp", "chmod", "mv", "grep", "awk", "date", "stat", "wc", "sort", "cut", "tail"];
 const STUBS = ["launchctl", "tmux", "claude"];
 const sealed = T + "/sealed.sh", sealedRuns = T + "/sealed-runs";
 // EVERY tmux call carries that environment, not this process's: tmux starts a new pane with
@@ -89,7 +89,7 @@ const check = (name, ok, detail) => {
   else { failures++; console.log("FAIL " + name + (detail === undefined ? "" : ": " + JSON.stringify(detail, null, 1))); }
 };
 
-const IDA = randomUUID(), IDB = randomUUID(), IDB2 = randomUUID(), IDC = randomUUID(), IDT = randomUUID(), IDX = randomUUID();
+const IDA = randomUUID(), IDB = randomUUID(), IDB2 = randomUUID(), IDC = randomUUID(), IDD = randomUUID(), IDT = randomUUID(), IDX = randomUUID();
 const transcript = (dir, sid, body = "") => {
   fs.mkdirSync(projDir(dir), { recursive: true });
   fs.writeFileSync(`${projDir(dir)}/${sid}.jsonl`, JSON.stringify({ sessionId: sid }) + "\n" + body);
@@ -131,8 +131,25 @@ const resetB = () => {
   fs.writeFileSync(idFile("seata"), IDA + "\n");
   fs.writeFileSync(idFile("seatb"), IDB + "\n");
   for (const f of fs.readdirSync(home + "/.claude")) if (/^rc-session-seat[ab]\./.test(f)) fs.rmSync(home + "/.claude/" + f);
+  // notes an earlier run left beside the id file. a refusal owes them back byte for byte.
+  fs.writeFileSync(idFile("seatb") + ".replaced", "older\n");
+  fs.writeFileSync(idFile("seatb") + ".consumed", "pending\n");
   fs.rmSync(T + "/launchctl-calls", { force: true });
+  fs.rmSync(T + "/ps-plan", { force: true });
 };
+// every file a run of the installer could write, with its bytes
+const snapshot = () => {
+  const out = {};
+  for (const d of [home + "/.claude", agents, home + "/.local/bin"]) for (const f of fs.readdirSync(d).sort()) {
+    const p = d + "/" + f;
+    if (fs.statSync(p).isFile()) out[p.slice(home.length)] = fs.readFileSync(p, "utf8");
+  }
+  return out;
+};
+const changed = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => a[k] !== b[k]);
+// what `ps -o command=` answers for the body, one line per call, the last one repeating:
+// a body whose client is replaced between two looks
+const psPlan = (...ids) => fs.writeFileSync(T + "/ps-plan", ids.map((i) => "claude --resume " + i + "\n").join(""));
 const launchctlCalls = () => read(T + "/launchctl-calls") ?? "";
 
 let runs = 0;
@@ -142,7 +159,8 @@ const sh = (s) => "'" + String(s).replaceAll("'", "'\\''") + "'";
 const fromInside = async (session, cwd, vars, args) => {
   const r = T + "/run" + ++runs;
   fs.writeFileSync(r + ".sh", ["#!/bin/bash", "cd " + sh(cwd), ...Object.entries(vars).map(([k, v]) => `export ${k}=${sh(v)}`),
-    `/bin/bash ${sh(sealed)} ${sh(installer)} ${args.map(sh).join(" ")} > ${sh(r + ".out")} 2> ${sh(r + ".err")}`, `echo $? > ${sh(r + ".rc")}`, ""].join("\n"));
+    `/bin/bash ${sh(sealed)} ${sh(installer)} ${args.map(sh).join(" ")} > ${sh(r + ".out")} 2> ${sh(r + ".err")}`, `echo $? > ${sh(r + ".rc")}`,
+    "sleep 10", ""].join("\n"));   // the window stays a while, as an agent's shell would: a restart the installer put off is still to come
   real("new-window", "-d", "-t", session + ":", "/bin/bash " + sh(r + ".sh"));
   for (const t0 = Date.now(); Date.now() - t0 < 60000 && !fs.existsSync(r + ".rc"); ) await sleep(50);
   return { status: Number((read(r + ".rc") ?? "-1").trim()), stdout: read(r + ".out") ?? "", stderr: read(r + ".err") ?? "" };
@@ -158,6 +176,17 @@ try {
   fs.writeFileSync(bin + "/launchctl", `#!/bin/bash\n# wb-identity-stub\nprintf '%s\\n' "$*" >> '${T}/launchctl-calls'\nexit 0\n`, { mode: 0o755 });
   // `claude` is bash under another name: the hook finds the body by a process NAMED claude
   fs.symlinkSync("/bin/bash", bin + "/claude");
+  // two shims over plain tools. `ps`: with a ps-plan file, a question about a command line is
+  // answered from it. `sleep 1`, the installer's wait for a body to come up, is cut short.
+  fs.writeFileSync(bin + "/ps", `#!/bin/bash
+if [ -s '${T}/ps-plan' ] && [[ " $* " == *" command= "* ]]; then
+  head -n 1 '${T}/ps-plan'
+  if [ "$(wc -l < '${T}/ps-plan')" -gt 1 ]; then tail -n +2 '${T}/ps-plan' > '${T}/ps-plan.next'; mv -f '${T}/ps-plan.next' '${T}/ps-plan'; fi
+  exit 0
+fi
+exec /bin/ps "$@"
+`, { mode: 0o755 });
+  fs.writeFileSync(bin + "/sleep", `#!/bin/bash\n[ "$1" = 1 ] && exec /bin/sleep 0.05\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
   // the plain tools, one link each. PATH is this directory and nothing else.
   for (const t of TOOLS) {
     if (STUBS.includes(t)) throw new Error("a stubbed name is in TOOLS: " + t);
@@ -264,6 +293,13 @@ exec /bin/bash "$@"
       rc === "0" && id(idFile("seata")) === IDA, { rc, got: id(idFile("seata")), want: IDA, declined: read(idFile("seata") + ".declined") });
   }
 
+  {
+    // TMUX_PANE names a pane tmux cannot find, so nothing can say which session this is
+    const r = spawnSync("/bin/bash", [sealed, hook], { env: { ...env, TMUX_PANE: "%99999", CLAUDE_RC_NAME: "madeup", CLAUDE_CODE_SESSION_ID: IDX }, input: "", encoding: "utf8" });
+    check("hook: a pane whose session tmux cannot name is not verified, and nothing is recorded for the name it carries",
+      r.status === 0 && !fs.existsSync(idFile("madeup")), { status: r.status, wrote: read(idFile("madeup")), declined: read(idFile("madeup") + ".declined"), err: r.stderr });
+  }
+
   // ---------------- the installer: whose values are these ----------------
   resetB();
   {
@@ -295,49 +331,104 @@ exec /bin/bash "$@"
 
   // ---------------- the installer: never a kill of a body that is not the caller's ----------------
   // each caller here is outside tmux (a plain terminal, a desktop window) and is not body B
-  const refused = (name, r, plistBefore) => check(name,
-    r.status !== 0 && /REFUSING/.test(r.stderr) && /seatb/.test(r.stderr) && alive("seatb") && read(plistOf("seatb")) === plistBefore && launchctlCalls() === "",
-    { status: r.status, alive: alive("seatb"), plistSame: read(plistOf("seatb")) === plistBefore, launchctl: launchctlCalls(), idfile: id(idFile("seatb")), out: r.stdout, err: r.stderr });
+  // a refusal: non-zero, said, the body up, launchctl never asked, and EVERY file as it was
+  const refused = (name, r, before) => { const diff = changed(before, snapshot()); check(name,
+    r.status !== 0 && /REFUSING/.test(r.stderr) && alive("seatb") && diff.length === 0 && launchctlCalls() === "",
+    { status: r.status, alive: alive("seatb"), filesChanged: diff, launchctl: launchctlCalls(), idfile: id(idFile("seatb")), out: r.stdout, err: r.stderr }); };
   const forB = { CLAUDE_RC_NAME: "seatb", CLAUDE_RC_DIR: dirB, CLAUDE_RC_RESUME: "1" };
   resetB();
   {
     fs.writeFileSync(idFile("seatb"), IDB2 + "\n");          // the recorded id is not the one the body was started on
-    const before = read(plistOf("seatb"));
+    const before = snapshot();
     const r = fromOutside(dirB, forB, ["--no-pin"]);
     refused("installer: body B is on another conversation than its recorded id: refused, B stays up, nothing written", r, before);
-    check("installer: ... and the recorded id is still the recorded id", id(idFile("seatb")) === IDB2, id(idFile("seatb")));
   }
   resetB();
   {
-    const before = read(plistOf("seatb"));
+    const before = snapshot();
     const r = fromOutside(dirB, { ...forB, CLAUDE_CODE_SESSION_ID: IDC }, []);   // another conversation's window, pinning itself over B
     refused("installer: another conversation run against body B's name: refused, B stays up, nothing written", r, before);
-    check("installer: ... and B's id file is put back to B's conversation", id(idFile("seatb")) === IDB && !fs.existsSync(idFile("seatb") + ".replaced"),
-      { got: id(idFile("seatb")), want: IDB, replaced: read(idFile("seatb") + ".replaced") });
+  }
+  resetB();
+  {
+    const before = snapshot();
+    const r = fromOutside(dirB, { ...forB, CLAUDE_CODE_SESSION_ID: IDA }, []);   // a conversation that lives in another folder
+    refused("installer: a conversation from another folder run against body B: refused, and it is not left pinned in B's id file", r, before);
+  }
+  resetB();
+  {
+    const before = snapshot();
+    const r = fromOutside(dirA, { CLAUDE_RC_NAME: "seatb", CLAUDE_RC_DIR: dirA, CLAUDE_RC_RESUME: "1", CLAUDE_CODE_SESSION_ID: IDA }, []);   // body A's conversation, which already has a body
+    refused("installer: a conversation that already has a body, run against body B: refused, and it is not left pinned in B's id file", r, before);
   }
   resetB();
   if (!py) console.log("skip installer: the chain-tip case needs python3 (the installer follows a chain only when it has one)");
   else {
     transcript(dirB, IDT, JSON.stringify({ continues: IDB }) + "\n");   // IDT continues IDB: its opening lines name its parent
-    const before = read(plistOf("seatb"));
+    const before = snapshot();
     const r = fromOutside(dirB, forB, ["--no-pin"]);
     refused("installer: body B's recorded conversation has a newer tip: refused, B stays up, nothing written", r, before);
-    check("installer: ... and B's id file still names what B is running, not the tip", id(idFile("seatb")) === IDB && !fs.existsSync(idFile("seatb") + ".superseded"),
-      { got: id(idFile("seatb")), want: IDB, tip: IDT });
   }
   fs.rmSync(`${projDir(dirB)}/${IDT}.jsonl`, { force: true });
   resetB();
   {
-    const before = read(plistOf("seatb"));
+    const before = snapshot();
     const r = fromOutside(dirB, { ...forB, CLAUDE_CODE_SESSION_ID: IDC, CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }, ["--no-pin"]);
     refused("installer: a desktop window of ANOTHER conversation run against body B: refused, B stays up, nothing written", r, before);
   }
   resetB();
+  const twin = { ...forB, CLAUDE_CODE_SESSION_ID: IDB, CLAUDE_CODE_ENTRYPOINT: "claude-desktop" };   // a window of the conversation body B runs
   {
-    // the one restart from outside that stays: the caller IS a window of the conversation the body runs
-    const r = fromOutside(dirB, { ...forB, CLAUDE_CODE_SESSION_ID: IDB, CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }, ["--defer"]);
-    check("installer: a desktop window of the SAME conversation still restarts its own body", r.status === 0 && !alive("seatb") && id(idFile("seatb")) === IDB,
-      { status: r.status, alive: alive("seatb"), err: r.stderr });
+    const r = fromOutside(dirB, twin, ["--defer"]);
+    check("installer: --defer restarts nothing now, not even the caller's own body", r.status === 0 && alive("seatb") && id(idFile("seatb")) === IDB,
+      { status: r.status, alive: alive("seatb"), out: r.stdout, err: r.stderr });
+  }
+  resetB();
+  {
+    // the one restart from outside that stays. no guard here to bring it back, so the run ends "did not come up"
+    const r = fromOutside(dirB, twin, []);
+    check("installer: a desktop window of the SAME conversation still restarts its own body", !alive("seatb") && id(idFile("seatb")) === IDB && /restarting it/.test(r.stdout),
+      { status: r.status, alive: alive("seatb"), out: r.stdout, err: r.stderr });
+  }
+
+  // ---------------- the installer: the body is looked at again at the moment of the kill ----------------
+  // the ps shim answers IDB the first time and IDD after: the client in B's pane was replaced mid-run
+  resetB();
+  {
+    psPlan(IDB, IDD);
+    const r = fromOutside(dirB, forB, ["--no-pin", "--defer"]);   // an unrelated caller; B was on its recorded id when judged
+    check("installer: body B's client changes after it was judged, unrelated caller with --defer: no kill", r.status === 0 && alive("seatb"), { status: r.status, alive: alive("seatb"), out: r.stdout, err: r.stderr });
+  }
+  resetB();
+  {
+    psPlan(IDB, IDD);
+    const r = fromOutside(dirB, forB, ["--no-pin"]);
+    check("installer: the same without --defer: no kill", r.status === 0 && alive("seatb"), { status: r.status, alive: alive("seatb"), out: r.stdout, err: r.stderr });
+  }
+  resetB();
+  {
+    psPlan(IDB, IDD);
+    const r = fromOutside(dirB, twin, []);                    // the caller's own body when judged, somebody else by the time of the kill
+    check("installer: the caller's own body is replaced by another client before the kill: not killed, non-zero, said",
+      r.status !== 0 && alive("seatb") && /NOT restarted/.test(r.stderr), { status: r.status, alive: alive("seatb"), out: r.stdout, err: r.stderr });
+  }
+  resetB();
+  if (py) {
+    // run from inside body B itself, whose conversation has a newer tip: the restart is its own and comes a few seconds later
+    transcript(dirB, IDT, JSON.stringify({ continues: IDB }) + "\n");
+    psPlan(IDB, IDD);                                        // ... and by then the pane holds another client
+    const r = await fromInside("seatb", dirB, { CLAUDE_CODE_SESSION_ID: IDB }, []);
+    await sleep(7000);
+    check("installer: the delayed restart of the caller's own session looks again first, and leaves a pane that now holds another client", r.status === 0 && alive("seatb"),
+      { status: r.status, alive: alive("seatb"), out: r.stdout, err: r.stderr });
+    // THE DOCUMENTED REPAIR for a conversation that rolled to a new id: run the installer from the body itself
+    resetB();
+    const r2 = await fromInside("seatb", dirB, { CLAUDE_CODE_SESSION_ID: IDB }, []);
+    let gone = false;
+    for (const t0 = Date.now(); Date.now() - t0 < 12000 && !(gone = !alive("seatb")); ) await sleep(100);
+    check("installer: run inside the body whose conversation rolled forward, it follows the chain and restarts itself onto the tip",
+      r2.status === 0 && gone && id(idFile("seatb")) === IDT, { status: r2.status, gone, idfile: id(idFile("seatb")), tip: IDT, out: r2.stdout, err: r2.stderr });
+    fs.rmSync(`${projDir(dirB)}/${IDT}.jsonl`, { force: true });
   }
 
   // ---------------- the doctor ----------------
