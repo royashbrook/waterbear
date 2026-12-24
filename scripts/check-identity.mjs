@@ -176,9 +176,10 @@ try {
   fs.writeFileSync(bin + "/launchctl", `#!/bin/bash\n# wb-identity-stub\nprintf '%s\\n' "$*" >> '${T}/launchctl-calls'\nexit 0\n`, { mode: 0o755 });
   // `claude` is bash under another name: the hook finds the body by a process NAMED claude
   fs.symlinkSync("/bin/bash", bin + "/claude");
-  // two shims over plain tools. `ps`: with a ps-plan file, a question about a command line is
-  // answered from it. `sleep 1`, the installer's wait for a body to come up, is cut short.
+  // two shims over plain tools. `ps`: with a ps-dead file it answers nothing and fails; with a
+  // ps-plan file, a question about a command line is answered from it. `sleep 1`, the installer's wait for a body to come up, is cut short.
   fs.writeFileSync(bin + "/ps", `#!/bin/bash
+[ -e '${T}/ps-dead' ] && exit 1
 if [ -s '${T}/ps-plan' ] && [[ " $* " == *" command= "* ]]; then
   head -n 1 '${T}/ps-plan'
   if [ "$(wc -l < '${T}/ps-plan')" -gt 1 ]; then tail -n +2 '${T}/ps-plan' > '${T}/ps-plan.next'; mv -f '${T}/ps-plan.next' '${T}/ps-plan'; fi
@@ -252,11 +253,18 @@ exec /bin/bash "$@"
     }
     {
       fs.renameSync(bin + "/launchctl", held);
-      fs.symlinkSync("/bin/launchctl", bin + "/launchctl");   // the right name in the right place, and not the stub
+      // the right name in the right place, and not the stub. the stand-ins do nothing at all
+      // (a link to /usr/bin/true, then a plain script with no mark): NEVER the real launchctl,
+      // so even a wrapper that let one through could ask nothing of launchd.
+      fs.symlinkSync("/usr/bin/true", bin + "/launchctl");
       const r = fromOutside(dirA, { CLAUDE_RC_NAME: "seatn" }, []);
       fs.rmSync(bin + "/launchctl");
+      fs.writeFileSync(bin + "/launchctl", "#!/bin/bash\nexit 0\n", { mode: 0o755 });
+      const r2 = fromOutside(dirA, { CLAUDE_RC_NAME: "seatn" }, []);
+      fs.rmSync(bin + "/launchctl");
       fs.renameSync(held, bin + "/launchctl");
-      check("seal: a launchctl in the temp bin that is not the stub file is refused too", r.status === 97 && r.stdout === "" && /seal: launchctl in the temp bin is not the stub file/.test(r.stderr) && untouched(), state(r));
+      check("seal: a launchctl in the temp bin that is a link to something else is refused too", r.status === 97 && r.stdout === "" && /seal: launchctl in the temp bin is not the stub file/.test(r.stderr) && untouched(), state(r));
+      check("seal: and so is a plain file there without the stub mark", r2.status === 97 && r2.stdout === "" && /seal: launchctl in the temp bin does not carry the stub mark/.test(r2.stderr) && untouched(), state(r2));
     }
     {
       const r = fromOutside(dirA, { CLAUDE_RC_NAME: "seatn", PATH: "/usr/bin:/bin:" + bin }, ["--print-config"]);
@@ -266,11 +274,11 @@ exec /bin/bash "$@"
 
   // ---------------- the capture hook ----------------
   // a session started in the pane by a process named claude, which fires the hook once
-  const fire = async (session, sessionEnv, sid) => {
+  const fire = async (session, sessionEnv, sid, as = bin + "/claude") => {
     const done = `${T}/hook-${session}.done`;
     fs.writeFileSync(`${T}/hook-${session}.sh`, `CLAUDE_CODE_SESSION_ID=${sid} /bin/bash ${sh(sealed)} ${sh(hook)} </dev/null\necho $? > ${sh(done)}\nsleep 600\n`);
     // by full path: only ever the stub
-    real("new-session", "-d", "-s", session, ...sessionEnv, `exec ${sh(bin + "/claude")} ${sh(`${T}/hook-${session}.sh`)}`);
+    real("new-session", "-d", "-s", session, ...sessionEnv, `exec ${sh(as)} ${sh(`${T}/hook-${session}.sh`)}`);
     for (const t0 = Date.now(); Date.now() - t0 < 15000 && !fs.existsSync(done); ) await sleep(50);
     real("kill-session", "-t", "=" + session);
     return (read(done) ?? "never ran").trim();
@@ -293,6 +301,30 @@ exec /bin/bash "$@"
       rc === "0" && id(idFile("seata")) === IDA, { rc, got: id(idFile("seata")), want: IDA, declined: read(idFile("seata") + ".declined") });
   }
 
+  {
+    // everything about the NAME checks out, and ps cannot say what this process descends from
+    fs.writeFileSync(idFile("seatp"), IDA + "\n"); fs.writeFileSync(idFile("seatp") + ".consumed", "pending\n");
+    fs.writeFileSync(T + "/ps-dead", "");
+    const rc = await fire("seatp", ["-e", "CLAUDE_RC_NAME=seatp"], IDX);
+    fs.rmSync(T + "/ps-dead");
+    check("hook: the seat's own session, but nothing can show this process descends from the pane's: the id file and its note are left as they were",
+      rc === "0" && read(idFile("seatp")) === IDA + "\n" && read(idFile("seatp") + ".consumed") === "pending\n",
+      { rc, id: read(idFile("seatp")), consumed: read(idFile("seatp") + ".consumed") });
+  }
+  {
+    // the positive match does not depend on the client being NAMED claude
+    const rc = await fire("seatv", ["-e", "CLAUDE_RC_NAME=seatv"], IDX, "/bin/bash");
+    check("hook: a client under another process name, shown to be the pane's own process, records its id", rc === "0" && id(idFile("seatv")) === IDX, { rc, got: id(idFile("seatv")) });
+  }
+  {
+    // a session NAMED for the seat whose own environment tmux cannot show the name in
+    fs.writeFileSync(idFile("seatg"), IDA + "\n");
+    real("set-environment", "-g", "CLAUDE_RC_NAME", "seatg");
+    const rc = await fire("seatg", [], IDX);
+    real("set-environment", "-g", "CLAUDE_RC_NAME", "seata");
+    check("hook: tmux cannot show the name in the session's own environment: unverified, nothing written, not even a note",
+      rc === "0" && id(idFile("seatg")) === IDA && !fs.existsSync(idFile("seatg") + ".declined"), { rc, id: id(idFile("seatg")), declined: read(idFile("seatg") + ".declined") });
+  }
   {
     // TMUX_PANE names a pane tmux cannot find, so nothing can say which session this is
     const r = spawnSync("/bin/bash", [sealed, hook], { env: { ...env, TMUX_PANE: "%99999", CLAUDE_RC_NAME: "madeup", CLAUDE_CODE_SESSION_ID: IDX }, input: "", encoding: "utf8" });
