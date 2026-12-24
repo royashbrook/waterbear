@@ -268,7 +268,13 @@ own that types into a body should call it rather than `tmux send-keys`. it exits
 was submitted: 1 the composer holds other text, 2 no composer on screen, 3 another writer holds the
 lock, 4 typed but the composer then held something else (Enter not pressed), 5 tmux failed.
 `waterbear-pane --state <session>` only looks. a ring that keeps being deferred gets one line in the
-guard's log when that starts and one when it is delivered. menu keys (the wake at first launch,
+guard's log when that starts and one when it is delivered. one case needs a hand: if a
+ring was typed and its Enter failed, the next try finishes it only when the ring fits on one row. a
+longer one that wrapped is left alone, because it cannot be told from text you typed, and rings wait
+behind it. to recover, look at the box. if it holds only that `[doorbell]` text, clear the box and
+the ring is typed and sent again on the next try. do not press Enter on it yourself: the guard still
+counts it as unsent and would send it a second time. if anything of yours is in the box, keep it,
+send or clear it as you meant to, and the ring follows. menu keys (the wake at first launch,
 restart's `/rc` menu, `selfcmd --keys`) do not go through it: it types text into a composer, nothing
 else. re-run the installer once to pick this up; a
 guard that is already running keeps its old code until its next start.

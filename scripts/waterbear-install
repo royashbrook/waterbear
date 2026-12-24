@@ -766,7 +766,10 @@ while tmux has-session -t "$NAME" 2>/dev/null; do
         # anything else (box busy or unreadable, another writer, a person typing in
         # between, a failed or hung tmux call) leaves the offset alone and the next tick
         # retries: a deferred ring is a late ring, not a lost one. a ring that was typed
-        # but not submitted is recognised next tick and gets its Enter, not a second copy.
+        # but not submitted is recognised next tick and gets its Enter, not a second copy,
+        # but only when it sits on ONE row of the box. a longer ring that wrapped cannot be
+        # proven ours, so it is refused like any other text and the ring waits, logged,
+        # until that text is cleared.
         send_rc=0
         "$PANE" "$NAME" "[doorbell] $msg" 2>/dev/null || send_rc=$?
         if [ "$send_rc" -eq 0 ]; then
