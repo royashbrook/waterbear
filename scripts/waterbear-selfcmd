@@ -51,6 +51,7 @@ EOF
 fi
 
 TARGET="$TMUX_PANE"
+PANE="$(dirname "$0")/waterbear-pane"   # the one typing path: body lock, composer rule, strip
 SESSION="$(tmux display -p -t "$TARGET" '#{session_name}')"
 SCREEN_FILE="${WB_SCREEN_FILE:-$HOME/.claude/waterbear-screen-$SESSION.txt}"
 SEQ_FILE="$SCREEN_FILE.seq"
@@ -72,15 +73,10 @@ is_interrupt_key() {
 
 capture() { tmux capture-pane -p -t "$TARGET"; }
 
-# Is there text sitting in the input box? Rather than parse the UI (which changes
-# between releases) this finds the LAST prompt-marker line and asks whether anything
-# follows the marker. An empty box renders as a bare marker; an idle one renders the
-# greyed placeholder, which is not real input.
+# Is there text sitting in the input box? The rule is waterbear-pane's: it finds the
+# composer box and asks whether every line inside it is blank. An empty box renders as a
+# bare marker; an idle one renders the greyed placeholder, which is not real input.
 #   0 = dirty (text is queued)   1 = clean   2 = could not find the input line
-# NOTE: an empty box renders as the marker followed by a NON-BREAKING space (U+00A0),
-# not an ASCII one, so [[:space:]] misses it and every box reads as occupied. Normalize
-# nbsp to a plain space before looking at anything.
-# keep escapes to drop faint or gray suggestions without dropping a typed prefix (#25).
 # A modal, detected POSITIVELY by its own footer rather than inferred from the absence
 # of an input line. Needed because the marker glyph is overloaded: the composer prompt
 # and a modal's selected row both render as "❯", so parsing for the marker alone reads
@@ -93,28 +89,10 @@ modal_open() {
 
 input_state() {
   if modal_open; then return 2; fi
-  local nbsp esc; nbsp="$(printf '\302\240')"; esc="$(printf '\033')"
-  tmux capture-pane -pe -t "$TARGET" | awk -v nb="$nbsp" -v esc="$esc" '
-    { gsub(nb, " ") }
-    # a faint span (2 anywhere in the SGR params) and the text it styles: ghost, drop
-    { gsub(esc "\\[([0-9]+;)*2(;[0-9]+)*m[^" esc "]*", "") }
-    # mid-turn the prompt itself is gray. keep it and any text after it.
-    { gsub(esc "\\[38;5;240m *[^ " esc "❯>][^" esc "]*", "") }
-    # every remaining escape sequence: styling, not content
-    { gsub(esc "\\[[0-9;]*[A-Za-z]", "") }
-    # skip list rows ("❯ 1. Bash"), which share the composer marker
-    /^[[:space:]]*(>|❯)[[:space:]]+[0-9]+\./ { next }
-    /^[[:space:]]*(>|❯)([[:space:]]|$)/ { line = $0; found = 1 }
-    END {
-      if (!found) { exit 2 }
-      sub(/^[[:space:]]*(>|❯)[[:space:]]*/, "", line)
-      sub(/[[:space:]]+$/, "", line)
-      if (line == "") { exit 1 }
-      if (line ~ /^Try "/) { exit 1 }
-      exit 0
-    }'
+  local rc=0   # waterbear-pane answers 0 empty, 1 text, 2 no composer
+  "$PANE" --state "$TARGET" >/dev/null 2>&1 || rc=$?
+  case "$rc" in 0) return 1 ;; 1) return 0 ;; *) return 2 ;; esac
 }
-input_dirty() { local rc=0; input_state || rc=$?; [ "$rc" -eq 0 ]; }
 
 # Written atomically, and stamped. The agent reads this file on a LATER turn with no
 # way to know whether the driver had finished, so a plain `>` redirect can hand back
@@ -274,18 +252,23 @@ fi
 
 emit_attach
 
-# Fork the driver so it outlives this turn. It types the text, gives the
-# autocomplete menu a beat to resolve (a slash command opens a picker, and the
-# first Enter only dismisses that), submits, then records the screen.
+# Fork the driver so it outlives this turn. waterbear-pane types the text under the body
+# lock, looks again, and submits only if the box holds exactly this text (so a person who
+# started typing meanwhile is never submitted). --twice: a slash command opens a picker
+# and the first Enter only dismisses that; if the text is still sitting in the box a
+# second later, it submits once more. then the screen is recorded, with what happened.
 (
-  tmux send-keys -t "$TARGET" -l "$TEXT"
-  sleep 1
-  tmux send-keys -t "$TARGET" Enter
-  sleep 1
-  # a slash command with a picker eats the first Enter; if the text is still
-  # sitting in the box, submit once more.
-  if input_dirty; then tmux send-keys -t "$TARGET" Enter; fi
-  settle_and_capture "text: $TEXT"
+  pane_rc=0
+  if [ "$FORCE" -eq 1 ]; then
+    "$PANE" --twice --force "$TARGET" "$TEXT" || pane_rc=$?
+  else
+    "$PANE" --twice "$TARGET" "$TEXT" || pane_rc=$?
+  fi
+  if [ "$pane_rc" -eq 0 ]; then
+    settle_and_capture "text: $TEXT"
+  else
+    settle_and_capture "text: $TEXT (NOT submitted, waterbear-pane exit $pane_rc)"
+  fi
 ) >/dev/null 2>&1 &
 disown 2>/dev/null || true
 
