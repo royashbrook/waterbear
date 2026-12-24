@@ -21,6 +21,21 @@
 // temp HOME, through a stub `tmux` on PATH that points every call at the private socket
 // and a stub `launchctl` that only writes down what it was asked. Nothing here touches a
 // real session, a real LaunchAgent or a real id file.
+//
+// THE SEAL. The installer starts launchd jobs and kills tmux sessions, so this file must
+// not be able to reach the real ones even when a check is wrong or a stub is missing:
+//   1. PATH is ONE directory, the temp bin. it holds the three stubs (launchctl, tmux,
+//      claude) and links to the plain tools the scripts use (TOOLS below), and nothing
+//      else. no system directory is on it, so a missing stub is "command not found".
+//   2. every run of the installer, the hook and the doctor goes through one wrapper
+//      (sealed.sh). it sets PATH and HOME itself, last, then proves each of the three
+//      names resolves to the stub in the temp bin and IS the stub, and only then execs.
+//      anything else exits 97 with nothing run.
+//   3. the first checks below take a stub away and show the wrapper refusing.
+// what stays reachable: the TOOLS links; the real tmux, only from the tmux stub and from
+// this file, always by absolute path with -S <the private socket>; /bin/bash by absolute
+// path. the scripts under test call nothing by absolute path (their only absolute paths
+// are the shebangs and the PATH string the installer writes into the plist).
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -58,7 +73,11 @@ const projDir = (dir) => projects + "/" + dir.replace(/[/.]/g, "-");
 const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8") : null);
 const id = (f) => (read(f) ?? "").trim();
 // the caller's environment, built from nothing: this file may itself be run from inside a body
-const env = { PATH: bin + ":/usr/bin:/bin", HOME: home, TMPDIR: T, SHELL: "/bin/sh", TERM: "xterm-256color" };
+const env = { PATH: bin, HOME: home, TMPDIR: T, SHELL: "/bin/sh", TERM: "xterm-256color" };
+// the plain tools the three scripts and the fixtures call. never one of the three stubbed names.
+const TOOLS = ["bash", "sh", "cat", "id", "tr", "head", "dirname", "basename", "plutil", "mkdir", "rm", "sed", "find", "cp", "chmod", "mv", "ps", "grep", "awk", "sleep", "date", "stat", "wc", "sort", "cut"];
+const STUBS = ["launchctl", "tmux", "claude"];
+const sealed = T + "/sealed.sh", sealedRuns = T + "/sealed-runs";
 // EVERY tmux call carries that environment, not this process's: tmux starts a new pane with
 // the PATH of the client that asked for it, so a call made with the real PATH would run the
 // real `launchctl` and the real `claude` inside the pane instead of the stubs.
@@ -107,7 +126,7 @@ const alive = (name) => real("has-session", "-t", "=" + name).status === 0;
 // body B, live, resumed onto IDB: back to a known state before every case, so each case
 // fails by itself on a tree without the fix (where the case before it killed the session)
 const resetB = () => {
-  if (!alive("seatb")) real("new-session", "-d", "-s", "seatb", "-c", dirB, ...guardEnv("seatb", "Seat B", dirB), `bash -c 'sleep 600; :' claude --resume ${IDB}`);
+  if (!alive("seatb")) real("new-session", "-d", "-s", "seatb", "-c", dirB, ...guardEnv("seatb", "Seat B", dirB), `/bin/bash -c 'sleep 600; :' claude --resume ${IDB}`);
   writePlist("seatb", "Seat B", dirB);
   fs.writeFileSync(idFile("seata"), IDA + "\n");
   fs.writeFileSync(idFile("seatb"), IDB + "\n");
@@ -122,29 +141,56 @@ const sh = (s) => "'" + String(s).replaceAll("'", "'\\''") + "'";
 // that session's, exactly as an agent's shell inside a body sees it
 const fromInside = async (session, cwd, vars, args) => {
   const r = T + "/run" + ++runs;
-  fs.writeFileSync(r + ".sh", ["#!/bin/bash", `export PATH=${sh(env.PATH)} HOME=${sh(home)}`,
-    // never run the installer unless the stubs are what it will find
-    `[ "$(command -v launchctl)" = ${sh(bin + "/launchctl")} ] && [ "$(command -v tmux)" = ${sh(bin + "/tmux")} ] && [ "$(command -v claude)" = ${sh(bin + "/claude")} ] || { echo 97 > ${sh(r + ".rc")}; exit 97; }`,
-    "cd " + sh(cwd), ...Object.entries(vars).map(([k, v]) => `export ${k}=${sh(v)}`),
-    `bash ${sh(installer)} ${args.map(sh).join(" ")} > ${sh(r + ".out")} 2> ${sh(r + ".err")}`, `echo $? > ${sh(r + ".rc")}`, ""].join("\n"));
-  real("new-window", "-d", "-t", session + ":", "bash " + sh(r + ".sh"));
+  fs.writeFileSync(r + ".sh", ["#!/bin/bash", "cd " + sh(cwd), ...Object.entries(vars).map(([k, v]) => `export ${k}=${sh(v)}`),
+    `/bin/bash ${sh(sealed)} ${sh(installer)} ${args.map(sh).join(" ")} > ${sh(r + ".out")} 2> ${sh(r + ".err")}`, `echo $? > ${sh(r + ".rc")}`, ""].join("\n"));
+  real("new-window", "-d", "-t", session + ":", "/bin/bash " + sh(r + ".sh"));
   for (const t0 = Date.now(); Date.now() - t0 < 60000 && !fs.existsSync(r + ".rc"); ) await sleep(50);
   return { status: Number((read(r + ".rc") ?? "-1").trim()), stdout: read(r + ".out") ?? "", stderr: read(r + ".err") ?? "" };
 };
 // run it from a plain terminal or a desktop window: no tmux around the caller at all
-const fromOutside = (cwd, vars, args) => spawnSync("bash", [installer, ...args], { cwd, env: { ...env, ...vars }, encoding: "utf8" });
+const fromOutside = (cwd, vars, args) => spawnSync("/bin/bash", [sealed, installer, ...args], { cwd, env: { ...env, ...vars }, encoding: "utf8" });
 const config = (out) => Object.fromEntries(out.split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
 
 try {
   for (const d of [bin, agents, home + "/.local/bin", home + "/.claude", dirA, dirB]) fs.mkdirSync(d, { recursive: true });
-  fs.writeFileSync(bin + "/tmux", `#!/bin/bash\nexec '${realTmux}' -S '${sock}' "$@"\n`, { mode: 0o755 });
-  fs.writeFileSync(bin + "/launchctl", `#!/bin/bash\nprintf '%s\\n' "$*" >> '${T}/launchctl-calls'\nexit 0\n`, { mode: 0o755 });
+  // the stubs. the second line of the two scripts is the mark the wrapper looks for.
+  fs.writeFileSync(bin + "/tmux", `#!/bin/bash\n# wb-identity-stub\nexec '${realTmux}' -S '${sock}' "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(bin + "/launchctl", `#!/bin/bash\n# wb-identity-stub\nprintf '%s\\n' "$*" >> '${T}/launchctl-calls'\nexit 0\n`, { mode: 0o755 });
   // `claude` is bash under another name: the hook finds the body by a process NAMED claude
   fs.symlinkSync("/bin/bash", bin + "/claude");
+  // the plain tools, one link each. PATH is this directory and nothing else.
+  for (const t of TOOLS) {
+    if (STUBS.includes(t)) throw new Error("a stubbed name is in TOOLS: " + t);
+    const at = ["/bin/" + t, "/usr/bin/" + t].find((p) => fs.existsSync(p));
+    if (!at) throw new Error("this machine has no " + t + " in /bin or /usr/bin");
+    fs.symlinkSync(at, bin + "/" + t);
+  }
   // the installer walks a compacted conversation with python3 when it finds one. use the one
   // this machine really has, by path, so the chain check below is honest about being skipped.
   const py = found("python3");
   if (py) fs.symlinkSync(py, bin + "/python3");
+  // the wrapper: the only way this file runs the installer, the hook or the doctor.
+  // PATH and HOME are set here, after everything the caller exported, and the three
+  // names are proven to be the stubs immediately before the exec. only builtins are
+  // used up to that point, so the proof does not depend on the PATH it is proving.
+  fs.writeFileSync(sealed, `#!/bin/bash
+export PATH=${sh(bin)} HOME=${sh(home)}
+hash -r
+refuse() { printf 'seal: %s. nothing was run.\\n' "$1" >&2; exit 97; }
+for t in launchctl tmux claude; do
+  got="$(command -v "$t" || true)"
+  [ "$got" = ${sh(bin)}/"$t" ] || refuse "$t resolves to \\"$got\\", not to the stub in the temp bin"
+done
+for t in launchctl tmux; do
+  [ -f ${sh(bin)}/"$t" ] && [ ! -L ${sh(bin)}/"$t" ] || refuse "$t in the temp bin is not the stub file"
+  mark=""; { read -r _; read -r mark; } < ${sh(bin)}/"$t" || true
+  [ "$mark" = "# wb-identity-stub" ] || refuse "$t in the temp bin does not carry the stub mark"
+done
+[ -L ${sh(bin)}/claude ] && [ ${sh(bin)}/claude -ef /bin/bash ] || refuse "claude in the temp bin is not the link to /bin/bash"
+[ "$#" -ge 1 ] || refuse "no script given"
+printf '%s\\n' "$*" >> ${sh(sealedRuns)}
+exec /bin/bash "$@"
+`, { mode: 0o755 });
 
   for (const [dir, sid] of [[dirA, IDA], [dirB, IDB], [dirB, IDB2], [dirB, IDC]]) transcript(dir, sid);
   writePlist("seata", "Seat A", dirA);
@@ -154,11 +200,46 @@ try {
   if (up.status !== 0) throw new Error("cannot start the private tmux server: " + up.stderr);
   for (const [k, v] of [["NAME", "seata"], ["TITLE", "Seat A"], ["DIR", dirA], ["WAKE", "wake seata"], ["RESUME", "1"], ["SESSION_FILE", idFile("seata")]]) real("set-environment", "-g", "CLAUDE_RC_" + k, v);
 
+  // ---------------- the seal, before anything is run through it ----------------
+  // each case would be a full install of a new body "seatn" (plist, guard, launchctl) if
+  // the wrapper let it through. it must exit 97 and the installer must not have started:
+  // no line in the wrapper's run log, no output, no plist, no guard, no launchctl call.
+  {
+    const guardFile = home + "/.local/bin/claude-rc-keepalive", held = T + "/held";
+    const untouched = () => !fs.existsSync(sealedRuns) && !fs.existsSync(plistOf("seatn")) && !fs.existsSync(guardFile) && launchctlCalls() === "";
+    const state = (r) => ({ status: r.status, out: r.stdout, err: r.stderr, runs: read(sealedRuns), plist: fs.existsSync(plistOf("seatn")), guard: fs.existsSync(guardFile), launchctl: launchctlCalls() });
+    for (const stub of STUBS) {
+      fs.renameSync(bin + "/" + stub, held);
+      const r = fromOutside(dirA, { CLAUDE_RC_NAME: "seatn" }, []);
+      fs.renameSync(held, bin + "/" + stub);
+      check("seal: with the " + stub + " stub gone the name resolves to nothing, the wrapper exits 97 and the installer never starts",
+        r.status === 97 && r.stdout === "" && r.stderr.includes("seal: " + stub + ' resolves to ""') && untouched(), state(r));
+    }
+    {
+      fs.renameSync(bin + "/launchctl", held);
+      const r = await fromInside("seata", dirA, { CLAUDE_RC_NAME: "seatn" }, []);
+      fs.renameSync(held, bin + "/launchctl");
+      check("seal: the same from a window inside a body", r.status === 97 && r.stdout === "" && /seal: launchctl resolves to ""/.test(r.stderr) && untouched(), state(r));
+    }
+    {
+      fs.renameSync(bin + "/launchctl", held);
+      fs.symlinkSync("/bin/launchctl", bin + "/launchctl");   // the right name in the right place, and not the stub
+      const r = fromOutside(dirA, { CLAUDE_RC_NAME: "seatn" }, []);
+      fs.rmSync(bin + "/launchctl");
+      fs.renameSync(held, bin + "/launchctl");
+      check("seal: a launchctl in the temp bin that is not the stub file is refused too", r.status === 97 && r.stdout === "" && /seal: launchctl in the temp bin is not the stub file/.test(r.stderr) && untouched(), state(r));
+    }
+    {
+      const r = fromOutside(dirA, { CLAUDE_RC_NAME: "seatn", PATH: "/usr/bin:/bin:" + bin }, ["--print-config"]);
+      check("seal: a caller PATH with the system directories first does not survive the wrapper", r.status === 0 && /^NAME=seatn$/m.test(r.stdout) && (read(sealedRuns) ?? "").includes("--print-config"), state(r));
+    }
+  }
+
   // ---------------- the capture hook ----------------
   // a session started in the pane by a process named claude, which fires the hook once
   const fire = async (session, sessionEnv, sid) => {
     const done = `${T}/hook-${session}.done`;
-    fs.writeFileSync(`${T}/hook-${session}.sh`, `CLAUDE_CODE_SESSION_ID=${sid} bash ${sh(hook)} </dev/null\necho $? > ${sh(done)}\nsleep 600\n`);
+    fs.writeFileSync(`${T}/hook-${session}.sh`, `CLAUDE_CODE_SESSION_ID=${sid} /bin/bash ${sh(sealed)} ${sh(hook)} </dev/null\necho $? > ${sh(done)}\nsleep 600\n`);
     // by full path: only ever the stub
     real("new-session", "-d", "-s", session, ...sessionEnv, `exec ${sh(bin + "/claude")} ${sh(`${T}/hook-${session}.sh`)}`);
     for (const t0 = Date.now(); Date.now() - t0 < 15000 && !fs.existsSync(done); ) await sleep(50);
@@ -262,7 +343,7 @@ try {
   // ---------------- the doctor ----------------
   resetB();
   {
-    const run = () => spawnSync("bash", [doctor, "seatb"], { env: { ...env, WB_SMALL_KB: "0" }, encoding: "utf8" });
+    const run = () => spawnSync("/bin/bash", [sealed, doctor, "seatb"], { env: { ...env, WB_SMALL_KB: "0" }, encoding: "utf8" });
     const good = run();
     fs.writeFileSync(idFile("seatb"), IDA + "\n");           // a real transcript, in body A's project folder
     const bad = run();
