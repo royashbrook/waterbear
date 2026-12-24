@@ -86,6 +86,31 @@ for name in "${names[@]}"; do
     t="$(printf '%s\n' "$matches" | while IFS= read -r m; do printf '%s %s\n' "$(wc -c < "$m" | tr -d ' ')" "$m"; done | sort -rn | head -1 | cut -d' ' -f2-)"
   fi
 
+  # THE FOLDER CHECK (#51). `claude --resume` only finds a conversation inside the project
+  # folder of the directory it is started in, so an id file is only good if its transcript
+  # sits under the body's OWN folder. An id that names a real, large, warm transcript in
+  # another folder passes every check here and is still the wrong conversation: it is what
+  # is left when another session wrote its id into this seat's file. The body's folder is
+  # the CLAUDE_RC_DIR in its plist; a body with no plist is not checked. Compared with
+  # every character that is not a letter or a digit read as "-", on both sides, so it does
+  # not depend on exactly which characters the client folds when it names the folder.
+  fold() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+  for pl in "$HOME/Library/LaunchAgents"/com.*.claude-rc."$name".plist; do
+    [ -f "$pl" ] || continue
+    bdir="$(plutil -extract EnvironmentVariables.CLAUDE_RC_DIR raw "$pl" 2>/dev/null || true)"
+    [ -n "$bdir" ] || continue
+    tdir="$(basename "$(dirname "$t")")"
+    phys="$(cd "$bdir" 2>/dev/null && pwd -P || true)"
+    if [ "$(fold "$tdir")" != "$(fold "$bdir")" ] && { [ -z "$phys" ] || [ "$(fold "$tdir")" != "$(fold "$phys")" ]; }; then
+      printf '%-14s WRONG FOLDER: %s… is a transcript in %s,\n' "$name" "${sid:0:8}" "$tdir"
+      printf '%-14s   not in the project folder of this body (it runs in %s).\n' "" "$bdir"
+      echo "      another session's id was written into this body's id file. a restart would not"
+      echo "      resume this body's conversation. put the right id back before the next respawn:"
+      echo "      the running body's process shows it (--resume <id>), or its newest transcript does."
+      rc=1
+    fi
+  done
+
   kb=$(( $(wc -c < "$t") / 1024 ))
   min=$(( ( $(date +%s) - $(stat -f %m "$t" 2>/dev/null || echo 0) ) / 60 ))
 
