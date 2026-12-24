@@ -160,14 +160,19 @@ do not hand the human homework: run the CONVERGE repair in
 
 ## Re-running waterbear IS the repair
 
-The installer is idempotent and self-healing, so "run waterbear again" is always the answer when
-something looks wrong, typed into ANY of the agent's windows:
+The installer is idempotent and self-healing, so "run waterbear again" is the answer when something
+looks wrong. WHERE it is typed matters in one case (item 1), because the installer restarts a body
+only for a caller it can prove is that body:
 
 1. **a compact rolled the conversation**: desktop compacts silently start a new conversation that
    continues the old one, so a body can end up faithfully persisting a conversation the human
    already left. The installer walks the continuation chain (the new conversation records its
-   parent) and resumes the TIP, wherever the command was typed. The stale window and the live
-   window converge on the same answer.
+   parent) and resumes the TIP. Run it FROM THE BODY: reach it at its remote-control entry (or
+   `tmux attach -t <name>`) and have it run the installer there; it follows the chain and restarts
+   itself onto the tip a few seconds later. A window still on the OLD id works too. A window on
+   the NEW id is refused (it is not the conversation the body is running, and the installer cannot
+   prove the two are one agent): if that is where you are, do not retry there and do not kill the
+   session by hand; tell the human to give the command to the body at its named entry.
 2. **the body is on the wrong conversation**: a running same-name body that does not match the
    target is replaced, and the replacement is deferred + forked when the body being replaced is the
    one running the command, so it finishes saying what is happening before its floor is removed.

@@ -16,6 +16,11 @@ window, because for a normal user this window is the only window there is:
    respawns the body onto the complete file within ~30s)
 3. verify, never assume: the respawned body's process shows `--resume <the tip id>`, and
    `waterbear doctor <name>` is green
+   This step is for a window on the SAME conversation id the body is running (the installer does
+   the same restart for you there). If this window is on a NEWER id, because a compact rolled the
+   conversation, do not kill anything from here: the installer refuses in this window, and the
+   repair is to have the body run the installer itself, at its remote-control entry or in
+   `tmux attach -t <name>`. It follows the chain and restarts itself onto the newest id.
 4. then your LAST message in this window is the handoff, and it is the fix's final act:
    "done. i am durable now. talk to me at the <entry name> chat (it is the one on your phone),
    this window is retired and will go stale. nothing needs archiving, you can just leave it."

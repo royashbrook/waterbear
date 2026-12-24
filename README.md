@@ -328,8 +328,21 @@ conversation is not pinned (`--pin` forces it). A value that differs from the ca
 And the installer restarts a running body only when that body is the caller's own: the command runs
 inside its session, or in a window of the very conversation it is running. Against any other live
 body (the recorded id differs from what it runs, the conversation has a newer tip, or the command
-runs in a desktop window) it refuses, exits non-zero and changes nothing; it names
-`waterbear-uninstall` and `waterbear-restart` for when the replacement is meant.
+runs in a desktop window) it refuses, exits non-zero and writes nothing: every check runs before
+the id file, the plist or the guard is touched. The body is looked at again at the moment of the
+restart, and `--defer` restarts nothing.
+
+One case that used to work from anywhere now has one place to run it. When a compact rolled the
+conversation to a new id, a window on the NEW id is not the conversation the body is running, so
+the installer refuses there. The repair is to run it **from the body itself**:
+
+1. reach the body: its remote-control entry on your phone or the desktop, or `tmux attach -t <name>`
+2. have it run the installer there (tell it "waterbear yourself", or run `waterbear install` in
+   its shell)
+3. it follows the chain to the newest conversation, says so, and restarts itself onto it a few
+   seconds later. `waterbear doctor <name>` then shows the new id.
+
+A window still on the OLD id (the one the body runs) can run it too.
 
 ## network recovery
 
@@ -512,9 +525,12 @@ scripts/waterbear-doctor max sam   # named ones
 
 It does not ask whether the file exists. It asks whether the id names a transcript on disk, and
 whether that transcript is the size and age of real work. A pointer at a 60 KB file last touched
-three days ago is a pointer at the wrong thing. It also asks where the transcript lives: one under
-another folder than the body's own (the `CLAUDE_RC_DIR` in its plist) is flagged `WRONG FOLDER`,
-because that is another session's id in this body's file, however healthy the transcript looks.
+three days ago is a pointer at the wrong thing. It also asks where the transcript lives: one that
+does not look like it is under the body's own folder (the `CLAUDE_RC_DIR` in its plist) is flagged
+`WRONG FOLDER`. That check is a heuristic and says so: it compares folder names with every
+character that is not a letter or digit read as `-`, so a moved or linked directory can trip it
+and two directories can fold to one name. It tells you where the transcript is, not who wrote the
+id; another session's id landing in this body's file is one way to get there.
 
 The other check that looks like success while failing: `claude update` leaves every running body
 on the old binary. `scripts/waterbear-restart --list` shows the drift and

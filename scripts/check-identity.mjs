@@ -428,6 +428,11 @@ exec /bin/bash "$@"
     for (const t0 = Date.now(); Date.now() - t0 < 12000 && !(gone = !alive("seatb")); ) await sleep(100);
     check("installer: run inside the body whose conversation rolled forward, it follows the chain and restarts itself onto the tip",
       r2.status === 0 && gone && id(idFile("seatb")) === IDT, { status: r2.status, gone, idfile: id(idFile("seatb")), tip: IDT, out: r2.stdout, err: r2.stderr });
+    // and from a window still on the OLD id, the one the body runs: its own body, so it is restarted onto the tip
+    resetB();
+    const r3 = fromOutside(dirB, twin, []);
+    check("installer: a window still on the id the body runs follows the chain and restarts that body onto the tip",
+      !alive("seatb") && id(idFile("seatb")) === IDT && /replacing it/.test(r3.stdout), { status: r3.status, alive: alive("seatb"), idfile: id(idFile("seatb")), out: r3.stdout, err: r3.stderr });
     fs.rmSync(`${projDir(dirB)}/${IDT}.jsonl`, { force: true });
   }
 
