@@ -1,0 +1,25 @@
+name: test
+
+# npm test on the host this tool supports. the pane checks drive a private tmux server, and
+# without tmux they would skip, so this job installs it and makes a skip a failure.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: brew install tmux
+      - run: npm test
+        env:
+          WB_REQUIRE_TMUX: 1
