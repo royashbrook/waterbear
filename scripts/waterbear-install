@@ -431,6 +431,16 @@ RC_PATH="$(dirname "$CLAUDE_BIN"):$(dirname "$TMUX_BIN"):/usr/bin:/bin:/usr/sbin
 
 mkdir -p "$BIN_DIR" "$HOME/Library/LaunchAgents"
 
+# --- the pane helper rides beside the guard: the guard types rings through it, and it is the
+#     same file waterbear-selfcmd and waterbear-restart call from this folder, so the lock and
+#     the composer rule have one source. copied BEFORE the guard is written (a new guard never
+#     lands without it) and by rename, for the reason given below. ---
+PANE_SRC="$(cd "$(dirname "$0")" && pwd)/waterbear-pane"
+[ -f "$PANE_SRC" ] || { echo "waterbear: $PANE_SRC is missing. waterbear-install needs waterbear-pane beside it (same scripts folder)." >&2; exit 1; }
+cp "$PANE_SRC" "$BIN_DIR/waterbear-pane.new"
+chmod +x "$BIN_DIR/waterbear-pane.new"
+mv -f "$BIN_DIR/waterbear-pane.new" "$BIN_DIR/waterbear-pane"
+
 # --- the keepalive guard: ensure the session is alive, block while it lives, exit when it
 #     dies so launchd KeepAlive respawns us (which recreates it). ---
 # write to a sibling and rename: `cat > "$GUARD"` truncates IN PLACE (same inode), and a running
@@ -486,54 +496,10 @@ net_up() {
   curl -sf -I --max-time 5 "$CONNECT_URL" >/dev/null 2>&1
 }
 
-# Run a command with a wall-clock bound. Returns the command's status, or 124 if it
-# had to be killed.
-#
-# WHY THIS EXISTS. Every tmux call here is a CLIENT talking to the tmux server over a
-# socket, and a client waits for the server's reply with no timeout of its own. If the
-# server does not answer, the call blocks forever, and because delivery is a single
-# sequential loop, one blocked call takes that seat off the bus permanently. Seen live:
-# a `send-keys` forked 2026-08-12 06:59 was still sitting in S when it was found on
-# 08-15, and the seat had been deaf for 3 days 9 hours behind it. Killing that one
-# process drained the backlog within seconds, so the guard was healthy the whole time
-# and simply waiting on a call that never returned. The delivery contract below is
-# careful and correct about a send that FAILS, and had no answer for a send that never
-# returns at all.
-#
-# NOT coreutils `timeout`: it is not on a clean macOS, and this ships to other people's
-# machines. Backgrounding plus a kill -0 poll needs nothing but the shell.
-#
-# The poll is 1s, so the bound is approximate. That is fine: this separates "wedged"
-# from "working", not "slow" from "fast".
-bounded() {
-  local secs="$1"; shift
-  "$@" &
-  local p=$! waited=0
-  while kill -0 "$p" 2>/dev/null; do
-    if [ "$waited" -ge "$secs" ]; then
-      kill -9 "$p" 2>/dev/null || true
-      wait "$p" 2>/dev/null || true
-      return 124
-    fi
-    sleep 1
-    waited=$(( waited + 1 ))
-  done
-  wait "$p"
-}
-
-# Same bound, for a call whose STDOUT we need. Output lands in $BOUNDED_OUT rather than
-# a command substitution, because $(...) would block on the child exactly like the bare
-# call does and there would be nothing left to bound.
-bounded_out() {
-  local secs="$1"; shift
-  local tmpf="${TMPDIR:-/tmp}/.wb-bounded.$$"
-  BOUNDED_OUT=''
-  bounded "$secs" sh -c 'exec "$@" >"$0" 2>/dev/null' "$tmpf" "$@"
-  local rc=$?
-  [ "$rc" -eq 0 ] && BOUNDED_OUT=$(cat "$tmpf" 2>/dev/null || true)
-  rm -f "$tmpf" 2>/dev/null || true
-  return $rc
-}
+# Everything typed into the session after launch goes through the pane helper the installer
+# puts beside this guard: one lock per body, one composer rule, every tmux call bounded so a
+# wedged tmux server costs a late ring instead of a deaf seat. see waterbear-pane.
+PANE="$(dirname "$0")/waterbear-pane"
 
 # crashloop detection: if the session GENUINELY dies + respawns fast (a bad resume id, corrupt state,
 # disk full, etc.), stop hammering, notify the human once, and back off. NOTE: an expired login does
@@ -678,6 +644,7 @@ if ! tmux has-session -t "$NAME" 2>/dev/null; then
     # A large session resumes behind a "Resume from summary / Resume full / Don't ask again" prompt
     # that a blind keystroke can't navigate. If it's showing, pick the recommended SUMMARY option
     # (option 1 is pre-highlighted, so Enter selects it) and let it load.
+    # NOT through waterbear-pane: a menu choice, not text for a composer.
     if tmux capture-pane -pt "$NAME" 2>/dev/null | grep -q "Resume from summary"; then
       tmux send-keys -t "$NAME" Enter
       sleep 3
@@ -687,6 +654,9 @@ if ! tmux has-session -t "$NAME" 2>/dev/null; then
     # concatenate onto (and garble) your text. On an empty box the leading Enter is a harmless no-op.
     # NOTE: this deliberately re-sends whatever was queued. That's the intended behavior here (it's
     # something you already typed), see README "the wake re-sends queued input" for the caveat.
+    # NOT through waterbear-pane: the first-launch wake runs once, before any doorbell, on a
+    # session nobody else types into yet, and it SUBMITS queued input on purpose, which the
+    # helper exists to refuse. it is the one place the guard types text by itself.
     tmux send-keys -t "$NAME" Enter
     sleep 2
     tmux send-keys -t "$NAME" -l "$NUDGE"
@@ -725,6 +695,10 @@ if [ -n "$DOORBELL" ]; then
     printf '%s' "$db_off" > "$OFF_FILE" 2>/dev/null || true
   fi
 fi
+# a ring that cannot be delivered is retried every tick. the log gets ONE line when that
+# starts (which answer, since when) and one when it ends, not a line per tick: a menu left
+# open or a draft left in the composer otherwise defers rings for hours without a word.
+defer_rc=0; defer_since=0; defer_tries=0
 net_state=up; down_since=0; last_tick=$(date +%s); last_probe=0
 while tmux has-session -t "$NAME" 2>/dev/null; do
   # SUSPEND/WAKE RESPAWN: date is wall-clock, so a loop gap far larger than our ~10s interval means the
@@ -752,8 +726,8 @@ while tmux has-session -t "$NAME" 2>/dev/null; do
       #      joined and cut at 400 chars, so the second arrived garbled inside the first with no
       #      marker that anything was truncated.
       #   3. don't type into a box that already has text: appending to someone's queued input sends
-      #      THEIR text with OUR ring stapled on. the empty-box check is the same marker+nbsp parse
-      #      as waterbear-selfcmd (an empty composer renders "❯" + U+00A0). if the box is busy or
+      #      THEIR text with OUR ring stapled on. the empty-box check is waterbear-pane's, the one
+      #      copy every writer uses (an empty composer renders "❯" + U+00A0). if the box is busy or
       #      unreadable, leave the offset alone and let the next tick retry: a deferred ring is a
       #      late ring, not a lost one.
       #   4. only whole lines are consumed; a partial line at EOF waits for its newline.
@@ -778,40 +752,6 @@ while tmux has-session -t "$NAME" 2>/dev/null; do
           break
         fi
         [ $(( line_len + 1 )) -le "$unread_len" ] || break   # no newline yet: partial write, wait
-        # empty-box check: match the composer marker line, normalize the non-breaking space.
-        # keep escapes (-e) to tell a suggestion from typed input (#25). drop only the
-        # suggestion span: faint (SGR 2) or gray (palette 240 in 2.1.352). a typed
-        # prefix still defers the ring.
-        pane_ok=0
-        # bounded: a wedged tmux server hangs a capture exactly like it hangs a send.
-        # On a timeout pane_txt is empty, which falls through to the existing
-        # "unreadable: retry next tick" path, so a stuck capture defers a ring instead
-        # of stranding the seat.
-        bounded_out 10 tmux capture-pane -pe -t "$NAME" || true
-        pane_txt="$BOUNDED_OUT"
-        if [ -n "$pane_txt" ]; then
-          nbsp="$(printf '\302\240')"
-          esc="$(printf '\033')"
-          if printf '%s\n' "$pane_txt" | awk -v nb="$nbsp" -v esc="$esc" '
-              { gsub(nb, " ") }
-              # a faint span (2 anywhere in the SGR params) and the text it styles: ghost, drop
-              { gsub(esc "\\[([0-9]+;)*2(;[0-9]+)*m[^" esc "]*", "") }
-              # mid-turn the prompt itself is gray. keep it and any text after it.
-              { gsub(esc "\\[38;5;240m *[^ " esc "❯>][^" esc "]*", "") }
-              # every remaining escape sequence: styling, not content
-              { gsub(esc "\\[[0-9;]*[A-Za-z]", "") }
-              /^[[:space:]]*(>|❯)([[:space:]]|$)/ { l = $0; f = 1 }
-              END {
-                if (!f) exit 1
-                sub(/^[[:space:]]*(>|❯)[[:space:]]*/, "", l); sub(/[[:space:]]+$/, "", l)
-                # "Press up to edit queued messages" is the 2.1.257+ placeholder for an
-                # empty composer with queued input behind it: typing into it just queues,
-                # so it is empty for delivery purposes (#35)
-                if (l == "" || l ~ /^Try "/ || l ~ /^Press up to edit queued messages$/) exit 0
-                exit 1
-              }'; then pane_ok=1; fi
-        fi
-        [ "$pane_ok" -eq 1 ] || break                        # busy/unreadable: retry next tick
         # a signed ring carries a trailing ` sig:<...>` (~300 chars of base64) that no session
         # should read: receivers verify from the signal-file line by id, so strip it before the
         # slice. otherwise the signature eats the 400-char budget and the model's tokens for nothing.
@@ -820,26 +760,44 @@ while tmux has-session -t "$NAME" 2>/dev/null; do
         [[ "$line" =~ ^(.*)\ sig:[^[:space:]]+$ ]] && line="${BASH_REMATCH[1]}"
         msg=$(printf '%s' "$line" | cut -c1-400)
         [ ${#line} -gt 400 ] && msg="$msg (truncated, full line in the signal file)"
-        # BOUNDED (see `bounded` above): a send that HANGS is treated as the send-FAILED
-        # path, which the contract already handles. The offset stays put and the next
-        # tick retries, so a wedged tmux costs a LATE ring instead of a deaf seat. 15s is
-        # far past any healthy send (they return in milliseconds) and far short of a
-        # human noticing.
-        bounded 15 tmux send-keys -t "$NAME" -l "[doorbell] $msg" 2>/dev/null
-        send_rc=$?
+        # the helper does the rest under the body lock: it types only into an EMPTY
+        # composer, strips control bytes, looks again, and presses Enter only if the box
+        # holds exactly this ring. 0 means Enter was sent, and ONLY 0 consumes the line.
+        # anything else (box busy or unreadable, another writer, a person typing in
+        # between, a failed or hung tmux call) leaves the offset alone and the next tick
+        # retries: a deferred ring is a late ring, not a lost one. a ring that was typed
+        # but not submitted is recognised next tick and gets its Enter, not a second copy,
+        # but only when it sits on ONE row of the box. a longer ring that wrapped cannot be
+        # proven ours, so it is refused like any other text and the ring waits, logged,
+        # until that text is cleared.
+        send_rc=0
+        "$PANE" "$NAME" "[doorbell] $msg" 2>/dev/null || send_rc=$?
         if [ "$send_rc" -eq 0 ]; then
-          sleep 1
-          bounded 15 tmux send-keys -t "$NAME" Enter 2>/dev/null || true
+          if [ "$defer_rc" -ne 0 ]; then
+            printf 'waterbear: ring delivered after %ss deferred, %s tries (last answer: waterbear-pane exit %s)\n' "$(( $(date +%s) - defer_since ))" "$defer_tries" "$defer_rc" >&2
+            defer_rc=0; defer_tries=0
+          fi
           db_off=$(( db_off + line_len + 1 ))               # consume ONLY after a successful send
           printf '%s' "$db_off" > "$OFF_FILE" 2>/dev/null || true
           sleep 1
         else
-          # Distinguish the two in the log: a plain failure is routine (pane gone,
-          # session mid-respawn), a TIMEOUT means the tmux server did not answer and is
-          # the defect this bound exists for. Without the label a recurrence reads as
-          # ordinary churn.
-          [ "$send_rc" -eq 124 ] && printf 'waterbear: send-keys TIMED OUT after 15s (tmux server not answering); ring deferred, offset untouched\n' >&2
-          break                                              # send failed: offset untouched, retry
+          # one line per episode. a new line only when the answer changes (a ring typed
+          # beside somebody else's text answers 4 once and 1 from then on).
+          if [ "$send_rc" -ne "$defer_rc" ]; then
+            case "$send_rc" in
+              1)   why="the composer holds text" ;;
+              2)   why="no composer on screen (a menu or a prompt is up)" ;;
+              3)   why="another writer holds the body lock" ;;
+              4)   why="ring typed but the composer then held other text; NOT submitted" ;;
+              124) why="tmux TIMED OUT (server not answering)" ;;
+              *)   why="tmux call failed" ;;
+            esac
+            [ "$defer_rc" -eq 0 ] && { defer_since=$(date +%s); defer_tries=0; }
+            defer_rc=$send_rc
+            printf 'waterbear: ring deferred at %s, waterbear-pane exit %s: %s. offset untouched, retrying every tick\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$send_rc" "$why" >&2
+          fi
+          defer_tries=$(( defer_tries + 1 ))
+          break                                              # not delivered: offset untouched, retry
         fi
       done
     fi

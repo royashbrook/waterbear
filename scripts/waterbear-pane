@@ -1,0 +1,385 @@
+#!/usr/bin/env bash
+# waterbear-pane -- the one way to type a line into a body's composer and submit it, and
+# the one copy of the rule that says whether the composer is empty.
+#
+#   waterbear-pane <target> <text>     type <text> into the composer of tmux <target>, submit it
+#   waterbear-pane --state <target>    print what the composer holds; exit 0 empty, 1 text, 2 none
+#
+# WHY ONE HELPER. The guard (doorbell rings), waterbear-selfcmd and waterbear-restart all
+# type into the same pane, and so can any outside script. Each used to look at the pane on
+# its own and then type blind, so two of them could land on one line and Enter submitted the
+# glued result, and a person who started typing after the look had their half-written
+# message submitted with machine text stapled on. Text typed into a composer goes through here:
+#
+#   1. a per-body LOCK, held across the whole look / type / look again / Enter sequence.
+#   2. the PANE IS PINNED: the target is resolved to its pane id once, and every later
+#      look and keystroke names that pane. a session name alone means "whatever window
+#      is active right now", and the active window can change between two calls.
+#   3. look: the composer must be on screen and every line inside it blank. otherwise
+#      nothing is typed.
+#   4. the text is stripped to one line with no control bytes before it is typed.
+#   5. look again after typing: Enter is pressed only if the composer holds exactly our
+#      text, interior spaces included. anything else means someone typed in between.
+#      nothing is submitted, nothing is cleared, their draft is theirs to deal with.
+#   6. exit 0 only when Enter was sent and tmux reported success. a caller that counts
+#      deliveries (the guard's doorbell offset) advances on 0 and on nothing else.
+#
+# WHAT IS STILL OPEN. The box is checked twice, not held. A keystroke that lands in the
+# same pane in the few milliseconds between the second look and the Enter is submitted
+# with our text, and whitespace typed at the very end of our text cannot be seen at all.
+# The lock only stops writers that use this helper.
+#
+# A previous attempt that was typed but never submitted (the writer was stopped before
+# Enter, or the Enter send failed) leaves exactly our text in the composer. step 3 knows
+# it: the same text is not typed twice, it goes straight to the Enter. That path is the
+# strict one: the box must be a single row equal to our text. a ring long enough to be
+# wrapped that was left typed is NOT picked up again (exit 1, and the guard logs that it
+# is deferring): it cannot be told from a person's draft with a newline in it.
+#
+# WHAT DELIBERATELY DOES NOT COME THROUGH HERE, and why. This helper types TEXT into a
+# COMPOSER. Keys sent to something that is not a composer stay with their callers:
+#   - the guard's first-launch wake (Enter, the wake text, Enter, Enter): it runs once,
+#     before any doorbell, on a session nobody else is typing into yet, and it submits
+#     queued input on purpose, which this helper would refuse to do.
+#   - the guard's Enter on "Resume from summary": a menu choice, not composer text.
+#   - waterbear-restart's /rc menu keys (Up Up Enter, Escape): menu navigation. the
+#     "/rc" text that opens the menu does come through here.
+#   - waterbear-selfcmd --keys: named keys for a modal, sent deliberately.
+# --force is for a person who has looked at the screen. nothing calls it on its own.
+#
+# exits: 0 submitted (--state: empty)   1 composer holds other text, nothing typed
+#        2 no composer on screen (a modal, a loading screen), nothing typed
+#        3 another writer holds the lock, nothing typed
+#        4 typed, but the composer then held something else; Enter NOT pressed
+#          (--twice: Enter pressed twice and our text is still sitting in the composer)
+#        5 a tmux call failed   124 a tmux call timed out   64 usage
+set -u
+
+usage() {
+  cat <<'EOF'
+usage: waterbear-pane [--force] [--twice] <target> <text>
+       waterbear-pane --state <target>
+
+  <target>  a tmux session name or pane id
+  --state   look only: print the composer's content, exit 0 empty / 1 holds text / 2 no composer
+  --force   type even when the composer holds other text, and submit without the second look
+  --twice   after Enter, if the composer still holds exactly our text (a slash command's
+            picker ate the Enter), press Enter once more, then look again: 0 only if
+            the text is gone, 4 if it is still there
+
+  WB_PANE_LOCK_DIR   where the per-body locks live (default ~/.claude/waterbear-locks)
+  WB_PANE_LOCK_WAIT  seconds to wait for another writer before giving up with exit 3 (default 15)
+  WB_PANE_PAUSE      seconds between typing and the second look (default 1)
+  WB_PANE_SETTLE     seconds the typed text gets to show up in the composer before exit 4 (default 5)
+
+exits: 0 submitted  1 composer holds other text  2 no composer  3 lock busy
+       4 typed but not submitted  5 tmux failed  124 tmux timed out
+EOF
+}
+
+STATE=0; FORCE=0; TWICE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --state)   STATE=1; shift ;;
+    --force)   FORCE=1; shift ;;
+    --twice)   TWICE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --)        shift; break ;;
+    -*)        usage >&2; exit 64 ;;
+    *)         break ;;
+  esac
+done
+[ $# -ge 1 ] || { usage >&2; exit 64; }
+TARGET="$1"; shift
+
+LOCK_DIR="${WB_PANE_LOCK_DIR:-$HOME/.claude/waterbear-locks}"
+LOCK_WAIT="${WB_PANE_LOCK_WAIT:-15}"
+PAUSE="${WB_PANE_PAUSE:-1}"
+SETTLE="${WB_PANE_SETTLE:-5}"
+TMUX_SECS=15    # far past any healthy tmux call, far short of a human noticing
+
+say() { printf 'waterbear-pane: %s\n' "$*" >&2; }
+
+# Run a command with a wall-clock bound. Returns the command's status, or 124 if it
+# had to be killed.
+#
+# WHY THIS EXISTS. Every tmux call here is a CLIENT talking to the tmux server over a
+# socket, and a client waits for the server's reply with no timeout of its own. If the
+# server does not answer, the call blocks forever, and because delivery is a single
+# sequential loop, one blocked call takes that seat off the bus permanently. Seen live:
+# a `send-keys` forked 2026-08-12 06:59 was still sitting in S when it was found on
+# 08-15, and the seat had been deaf for 3 days 9 hours behind it. Killing that one
+# process drained the backlog within seconds, so the guard was healthy the whole time
+# and simply waiting on a call that never returned.
+#
+# NOT coreutils `timeout`: it is not on a clean macOS, and this ships to other people's
+# machines. Backgrounding plus a kill -0 poll needs nothing but the shell.
+bounded() {
+  local secs="$1"; shift
+  "$@" &
+  local p=$! waited=0
+  while kill -0 "$p" 2>/dev/null; do
+    if [ "$waited" -ge $(( secs * 10 )) ]; then
+      kill -9 "$p" 2>/dev/null || true
+      wait "$p" 2>/dev/null || true
+      return 124
+    fi
+    sleep 0.1
+    waited=$(( waited + 1 ))
+  done
+  wait "$p"
+}
+
+# Same bound, for a call whose STDOUT we need. Output lands in $BOUNDED_OUT rather than
+# a command substitution, because $(...) would block on the child exactly like the bare
+# call does and there would be nothing left to bound.
+bounded_out() {
+  local secs="$1"; shift
+  local tmpf="${TMPDIR:-/tmp}/.wb-bounded.$$"
+  BOUNDED_OUT=''
+  bounded "$secs" sh -c 'exec "$@" >"$0" 2>/dev/null' "$tmpf" "$@"
+  local rc=$?
+  [ "$rc" -eq 0 ] && BOUNDED_OUT=$(cat "$tmpf" 2>/dev/null || true)
+  rm -f "$tmpf" 2>/dev/null || true
+  return $rc
+}
+
+# a tmux call that changes the pane: 0, or 124 timed out, or 5 failed.
+tm() {
+  bounded "$TMUX_SECS" tmux "$@" 2>/dev/null
+  case $? in 0) return 0 ;; 124) return 124 ;; *) return 5 ;; esac
+}
+
+nbsp="$(printf '\302\240')"; esc="$(printf '\033')"
+
+# THE composer rule. Sets $BOX to the composer's content. Returns 0 empty, 1 holds text,
+# 2 no composer on screen, 5 / 124 when the pane could not be read.
+#
+# The composer is the box at the bottom of the screen: the last two rule lines, with the
+# prompt mark on the first line between them. It is empty only when EVERY line in the box
+# is blank. (The rule this replaces read the last line that began with the mark and
+# nothing else, so a draft whose last line was a bare ">" or whose first line was blank
+# read as an empty composer, and got typed into.)
+#
+# keep escapes (-e) to tell ghost text from typed input (#25). The styling is PARSED, not
+# pattern-matched: tmux writes an SGR sequence only where the style changes, so the state
+# is carried from sequence to sequence and across lines. Text is dropped as ghost text in
+# exactly three cases, and in every other case it is something a person typed:
+#   - it is drawn FAINT: a 2 that is its own SGR parameter. the 2 inside 38;2;R;G;B,
+#     38;5;2 and the same forms of 48 and 58 is a colour argument, not faint.
+#   - its foreground is palette gray 240, the suggestion colour in 2.1.352, and it does
+#     not begin with the prompt mark (mid-turn the mark itself is drawn in that gray).
+#   - it is one of the two placeholder lines AND its foreground is a gray: palette
+#     232-255, palette 8, bright black (90), or truecolor with R = G = B. the words in
+#     the default colour, or in any colour that is not a gray, are a draft.
+# A "│" is content: the composer has no side borders. A box drawn with corners is not it.
+# A box with more than one row is never empty: the second row is a newline someone typed.
+read_box() {
+  local rc
+  BOX=''
+  bounded_out "$TMUX_SECS" tmux capture-pane -pe -t "$TARGET"
+  case $? in 0) ;; 124) return 124 ;; *) return 5 ;; esac
+  BOX=$(printf '%s\n' "$BOUNDED_OUT" | awk -v nb="$nbsp" -v esc="$esc" '
+    function sgr(seq,   a, n, i, v) {
+      n = split(seq, a, ";")
+      if (n == 0) { faint = 0; fg = ""; return }
+      for (i = 1; i <= n; i++) {
+        v = a[i] + 0
+        if (v == 0) { faint = 0; fg = "" }
+        else if (v == 2) faint = 1
+        else if (v == 22) faint = 0
+        else if (v == 39) fg = ""
+        else if ((v >= 30 && v <= 37) || (v >= 90 && v <= 97)) fg = "b" v
+        else if (v == 38 || v == 48 || v == 58) {
+          if (a[i + 1] + 0 == 5) { if (v == 38) fg = "p" (a[i + 2] + 0); i += 2 }
+          else if (a[i + 1] + 0 == 2) { if (v == 38) fg = (a[i + 2] == a[i + 3] && a[i + 3] == a[i + 4]) ? "gray" : "rgb"; i += 4 }
+        }
+      }
+    }
+    function isgray(   n) {
+      if (fg == "gray" || fg == "b90" || fg == "p8") return 1
+      if (fg ~ /^p/) { n = substr(fg, 2) + 0; return (n >= 232 && n <= 255) }
+      return 0
+    }
+    function keep(t) {
+      if (t == "" || faint) return ""
+      if (fg == "p240" && t ~ /[^ ]/ && t !~ /^ *(>|❯)/) return ""
+      if (isgray() && (t ~ /^ *Try "/ || t ~ /^ *Press up to edit queued messages *$/)) return ""
+      return t
+    }
+    # the line with its ghost text and every escape sequence removed
+    function clean(s,   out) {
+      out = ""
+      while (match(s, esc "\\[[0-9;]*[A-Za-z]")) {
+        out = out keep(substr(s, 1, RSTART - 1))
+        if (substr(s, RSTART + RLENGTH - 1, 1) == "m") sgr(substr(s, RSTART + 2, RLENGTH - 3))
+        s = substr(s, RSTART + RLENGTH)
+      }
+      return out keep(s)
+    }
+    { gsub(nb, " ") }
+    # a rule line is an edge of the box in whatever colour it is drawn: test it bare
+    { p = $0; gsub(esc "\\[[0-9;]*[A-Za-z]", "", p); t = clean($0) }
+    p ~ /^[[:space:]]*───/ { top = bot; bot = NR; next }
+    { sub(/[[:space:]]+$/, "", t); c[NR] = t }
+    END {
+      if (!top || bot - top < 2) exit 2
+      l = c[top + 1]
+      if (l !~ /^[[:space:]]*(>|❯)([[:space:]]|$)/) exit 2
+      # a list row ("❯ 1. Bash") shares the composer mark: that box is a menu
+      if (l ~ /^[[:space:]]*(>|❯)[[:space:]]+[0-9]+\./) exit 2
+      sub(/^[[:space:]]*(>|❯)[[:space:]]*/, "", l)
+      c[top + 1] = l
+      busy = (bot - top > 2)
+      for (i = top + 1; i < bot; i++) { if (c[i] ~ /[^[:space:]]/) busy = 1; print c[i] }
+      printf "."      # keeps blank rows at the end from being lost in $(...)
+      exit busy
+    }')
+  rc=$?
+  BOX="${BOX%.}"; BOX="${BOX%$'\n'}"
+  return $rc
+}
+
+# Does $BOX hold exactly $TEXT? Every character counts, interior spaces included: "/r c"
+# is not "/rc". Spaces at the very start and end of the text are not compared, because a
+# capture cannot show them.
+#
+# $1 = strict, the look BEFORE typing, at a box somebody else may have filled. Nothing is
+# forgiven: the box must be ONE row and equal the text. A text found across several rows
+# may be ours, wrapped, or a person's draft with a newline in it, and telling them apart
+# takes knowing how the client wraps, which this script does not. It is refused.
+#
+# without $1, the look AFTER typing. We saw this box empty, under the lock, and typed the
+# text ourselves, so a row break INSIDE the text is the client wrapping it: at a break,
+# and only there, any spaces are skipped (the break itself, and the indent of the next
+# row). A key pressed by someone else lands at the cursor, which is after our text: it
+# shows as an extra character or an extra row, and neither matches. An empty row never
+# matches.
+box_is_ours() {
+  local strict="${1:-}" rest line first=1
+  rest="$(printf '%s' "$TEXT" | sed "s/$nbsp/ /g")"
+  rest="${rest#"${rest%%[! ]*}"}"
+  if [ -n "$strict" ]; then case "$BOX" in *$'\n'*) return 1 ;; esac; fi
+  while IFS= read -r line; do
+    line="${line#"${line%%[! ]*}"}"; line="${line%"${line##*[! ]}"}"
+    [ -n "$line" ] || return 1
+    [ "$first" -eq 1 ] || rest="${rest#"${rest%%[! ]*}"}"
+    case "$rest" in "$line"*) rest="${rest#"$line"}" ;; *) return 1 ;; esac
+    first=0
+  done <<EOF
+$BOX
+EOF
+  [ -z "${rest// /}" ]
+}
+
+if [ "$STATE" -eq 1 ]; then
+  rc=0; read_box || rc=$?
+  [ -n "$BOX" ] && printf '%s\n' "$BOX"
+  exit "$rc"
+fi
+
+# one line, no control bytes: a newline or carriage return in the text would submit early,
+# an escape would be read as a key. tab, newline and return become a space so words do not
+# run together; every other byte in 0x00-0x1F and 0x7F is dropped.
+TEXT="$(printf '%s' "$*" | LC_ALL=C tr '\t\n\r' '   ' | LC_ALL=C tr -d '\000-\037\177')"
+[ -n "${TEXT// /}" ] || { say "nothing to type"; exit 64; }
+
+# THE LOCK. A directory, because mkdir is atomic and macOS has no flock(1). It is named
+# for the tmux session, and it holds one file named for its owner's pid. A lock whose
+# owner is dead is taken over by RENAMING that file to our own pid: rename is atomic, so
+# when two waiters both see the dead owner exactly one of them wins, and nobody ever
+# removes a lock a live owner just made.
+LOCK=""
+lock_take() {
+  local lock="$LOCK_DIR/$1.lock" waited=0 o pid
+  ( umask 077; mkdir -p "$LOCK_DIR" ) 2>/dev/null
+  while :; do
+    if mkdir "$lock" 2>/dev/null && : 2>/dev/null > "$lock/owner.$$"; then LOCK="$lock"; return 0; fi
+    o="$(ls "$lock" 2>/dev/null | head -n 1)"
+    pid="${o#owner.}"
+    if [ -n "$o" ]; then
+      case "$pid" in ''|*[!0-9]*) pid=0 ;; esac
+      if [ "$pid" -eq 0 ] || ! kill -0 "$pid" 2>/dev/null; then
+        if mv "$lock/$o" "$lock/owner.$$" 2>/dev/null; then LOCK="$lock"; return 0; fi
+        continue
+      fi
+    elif [ "$waited" -ge 10 ]; then
+      # no owner file for a full second: the owner died between its mkdir and its mark.
+      # rmdir only removes an EMPTY directory, so a live owner is never undone here.
+      rmdir "$lock" 2>/dev/null
+    fi
+    [ "$waited" -ge $(( LOCK_WAIT * 10 )) ] && return 1
+    sleep 0.1
+    waited=$(( waited + 1 ))
+  done
+}
+lock_drop() {
+  [ -n "$LOCK" ] || return 0
+  rm -f "$LOCK/owner.$$" 2>/dev/null; rmdir "$LOCK" 2>/dev/null
+  LOCK=""
+}
+trap lock_drop EXIT
+trap 'exit 130' INT TERM
+
+# PIN THE PANE. Asked once: the pane id and the session it belongs to. From
+# here on every look and every key names the pane id, so a window switch in the session
+# cannot move the Enter to a pane we never looked at. The lock stays named for the
+# SESSION: a body is one session, the guard and every other writer name it that way, and
+# it keeps two writers apart even when they were handed different panes of one body.
+bounded_out "$TMUX_SECS" tmux display-message -p -t "$TARGET" '#{pane_id} #{session_name}'
+case $? in 0) ;; 124) say "tmux did not answer"; exit 124 ;; *) say "no tmux target '$TARGET'"; exit 5 ;; esac
+PANE_ID="${BOUNDED_OUT%% *}"
+case "$PANE_ID" in %[0-9]*) ;; *) say "no tmux target '$TARGET'"; exit 5 ;; esac
+SESSION="$(printf '%s' "${BOUNDED_OUT#* }" | LC_ALL=C tr -c 'A-Za-z0-9._-' '_')"
+[ -n "$SESSION" ] || { say "no tmux target '$TARGET'"; exit 5; }
+TARGET="$PANE_ID"
+
+lock_take "$SESSION" || { say "another writer holds $LOCK_DIR/$SESSION.lock; nothing typed"; exit 3; }
+
+rc=0; read_box || rc=$?
+type_it=1
+case "$rc" in
+  0) ;;
+  1) if box_is_ours strict; then
+       type_it=0   # ours, typed by an attempt that never got to Enter: do not type it twice
+     elif [ "$FORCE" -ne 1 ]; then
+       say "the composer holds text; nothing typed"; exit 1
+     fi ;;
+  2) say "no composer on screen; nothing typed"; exit 2 ;;
+  *) say "could not read the pane; nothing typed"; exit "$rc" ;;
+esac
+
+if [ "$type_it" -eq 1 ]; then
+  tm send-keys -t "$TARGET" -l -- "$TEXT" || { rc=$?; say "typing failed"; exit "$rc"; }
+  sleep "$PAUSE"
+  if [ "$FORCE" -ne 1 ]; then
+    i=0; ours=0
+    while :; do
+      read_box
+      if box_is_ours; then ours=1; break; fi
+      [ "$i" -ge $(( SETTLE * 5 )) ] && break
+      sleep 0.2
+      i=$(( i + 1 ))
+    done
+    [ "$ours" -eq 1 ] || { say "typed, but the composer then held something else; Enter not pressed"; exit 4; }
+  fi
+fi
+
+tm send-keys -t "$TARGET" Enter || { rc=$?; say "typed, but the Enter send failed; not submitted"; exit "$rc"; }
+if [ "$TWICE" -eq 1 ]; then
+  sleep 1
+  read_box
+  if box_is_ours; then
+    tm send-keys -t "$TARGET" Enter || { rc=$?; say "the first Enter did not submit and the second Enter send failed; not submitted"; exit "$rc"; }
+    # 0 only if that one took: look until our text is gone
+    i=0
+    while :; do
+      sleep 0.2
+      read_box
+      box_is_ours || break
+      [ "$i" -ge $(( SETTLE * 5 )) ] && { say "Enter pressed twice and the text is still in the composer; not submitted"; exit 4; }
+      i=$(( i + 1 ))
+    done
+  fi
+fi
+exit 0
