@@ -171,6 +171,9 @@ something looks wrong, typed into ANY of the agent's windows:
 2. **the body is on the wrong conversation**: a running same-name body that does not match the
    target is replaced, and the replacement is deferred + forked when the body being replaced is the
    one running the command, so it finishes saying what is happening before its floor is removed.
+   Only your OWN body is ever replaced: the command runs inside it, or in a window of the very
+   conversation it is running. Against any other live body the installer refuses and changes
+   nothing. Relay that refusal; do not work around it by killing the session yourself.
 3. **everything is already right**: nothing happens. A correct install re-run is a no-op, which is
    what makes it safe to tell a confused user "just run it again".
 

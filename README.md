@@ -319,6 +319,18 @@ at all. Without this, re-running the installer from inside a leaked-into session
 session's title, wake prompt, and directory into this body's plist. `--print-config` shows the
 outcome of the whole resolution without touching anything.
 
+The same holds one level in. Inside a body, the session's own environment carries that body's
+values, put there by its guard. Run the installer there for a **different** body (only
+`CLAUDE_RC_NAME` changed) and every value that equals the session's is the caller's identity, not the
+target's: it is ignored and named on stderr, the target's own plist fills the slot, and the caller's
+conversation is not pinned (`--pin` forces it). A value that differs from the caller's still wins.
+
+And the installer restarts a running body only when that body is the caller's own: the command runs
+inside its session, or in a window of the very conversation it is running. Against any other live
+body (the recorded id differs from what it runs, the conversation has a newer tip, or the command
+runs in a desktop window) it refuses, exits non-zero and changes nothing; it names
+`waterbear-uninstall` and `waterbear-restart` for when the replacement is meant.
+
 ## network recovery
 
 Remote control registers when the process starts and rides a persistent connection. A **sustained**
@@ -485,8 +497,11 @@ real conversation is orphaned on disk with nothing naming it.
 
 The capture hook therefore establishes identity by POSITION, not by the inherited label: the body is
 the process tmux started in the pane, and a session whose nearest `claude` ancestor is anything else
-is running *inside* the body rather than *being* it, so it keeps its hands off the file. When it
-declines it records why in `~/.claude/rc-session-<name>.declined`.
+is running *inside* the body rather than *being* it, so it keeps its hands off the file. The label
+also has to be the session's own: the tmux session must be named for the seat and carry
+`CLAUDE_RC_NAME` in its own environment, as a guard-started body does. A `claude` started by hand in
+another tmux session inherits the name from the server's global environment and is not the seat.
+When the hook declines it records why in `~/.claude/rc-session-<name>.declined`.
 
 Because this is a failure that looks exactly like success, check it rather than trust it:
 
@@ -497,7 +512,9 @@ scripts/waterbear-doctor max sam   # named ones
 
 It does not ask whether the file exists. It asks whether the id names a transcript on disk, and
 whether that transcript is the size and age of real work. A pointer at a 60 KB file last touched
-three days ago is a pointer at the wrong thing.
+three days ago is a pointer at the wrong thing. It also asks where the transcript lives: one under
+another folder than the body's own (the `CLAUDE_RC_DIR` in its plist) is flagged `WRONG FOLDER`,
+because that is another session's id in this body's file, however healthy the transcript looks.
 
 The other check that looks like success while failing: `claude update` leaves every running body
 on the old binary. `scripts/waterbear-restart --list` shows the drift and
