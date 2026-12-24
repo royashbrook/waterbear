@@ -118,6 +118,27 @@ if [ -n "${TMUX:-}" ]; then
       unset "$_v"
     fi
   done
+  # THE SESSION ENVIRONMENT IS A CHOICE ONLY FOR THE BODY IT BELONGS TO (#51). Every guard
+  # puts its own identity into its session's environment, so inside body A those values
+  # read as deliberate to the check above. Installing for body B from there with only
+  # CLAUDE_RC_NAME=B set took A's title, folder and id file as B's and wrote them into B's
+  # plist. The signature is as precise as the ambient one: this session's own environment
+  # names a body (the guard put CLAUDE_RC_NAME there), the install is for a different one,
+  # and the value equals this session's. That is the caller's identity, not B's; it is
+  # ignored, and B's own plist or the defaults fill the slot. A value that differs from
+  # the caller's was passed for B and still wins.
+  _own="$(tmux show-environment CLAUDE_RC_NAME 2>/dev/null || true)"
+  case "$_own" in CLAUDE_RC_NAME=?*) _own="${_own#*=}" ;; *) _own="" ;; esac
+  if [ -n "$_own" ] && [ -n "${CLAUDE_RC_NAME:-}" ] && [ "$CLAUDE_RC_NAME" != "$_own" ]; then
+    FOREIGN_BODY="$_own"
+    for _v in CLAUDE_RC_TITLE CLAUDE_RC_NO_TITLE CLAUDE_RC_DIR CLAUDE_RC_WAKE CLAUDE_RC_RESUME CLAUDE_RC_RESUME_WAKE CLAUDE_RC_DOORBELL CLAUDE_RC_SESSION_FILE CLAUDE_RC_WRAP CLAUDE_RC_ARGS; do
+      eval "_val=\${$_v:-}"
+      [ -n "$_val" ] || continue
+      [ "$(tmux show-environment "$_v" 2>/dev/null || true)" = "$_v=$_val" ] || continue
+      echo "waterbear: ignoring $_v, it is the \"$_own\" body's own value (you are inside that body, and this install is for \"$CLAUDE_RC_NAME\"). pass a different value to set it" >&2
+      unset "$_v"
+    done
+  fi
 fi
 
 NAME="${CLAUDE_RC_NAME:-claude}"
@@ -241,6 +262,16 @@ PIN_DECLINED=""
 PIN_REPLACED=""
 case " $* " in *" --no-pin "*) NO_PIN=1 ;; *) NO_PIN=0 ;; esac
 case " $* " in *" --pin "*) FORCE_PIN=1 ;; *) FORCE_PIN=0 ;; esac
+# Run from inside ANOTHER body (see FOREIGN_BODY above), the session id in the environment
+# is that body's conversation, the same class of value as its title and folder. Pinning it
+# would point the target body at the caller's conversation. --pin still forces it.
+if [ -n "${FOREIGN_BODY:-}" ] && [ "$NO_PIN" -eq 0 ] && [ "$FORCE_PIN" -eq 0 ] && [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
+  NO_PIN=1
+  echo "waterbear: not pinning this session's conversation: it is the \"$FOREIGN_BODY\" body's, and this install is for \"$NAME\" (--pin forces it)" >&2
+fi
+# what the id file held before this run, so a refusal further down can put it back
+SF_HAD=0; SF_BEFORE=""; CHAINED=0
+if [ -f "$SESSION_FILE" ]; then SF_HAD=1; SF_BEFORE="$(cat "$SESSION_FILE" 2>/dev/null || true)"; fi
 if [ "$RESUME" = "1" ] && [ "$NO_PIN" -eq 0 ] && [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
   EXISTING=""
   [ -s "$SESSION_FILE" ] && EXISTING="$(head -n1 "$SESSION_FILE" | tr -d '[:space:]')"
@@ -374,6 +405,7 @@ CHAIN_EOF
     printf '%s\n' "$RESUME_TARGET" > "$SESSION_FILE.superseded" 2>/dev/null || true
     printf '%s\n' "$TIP" > "$SESSION_FILE"
     RESUME_TARGET="$TIP"
+    CHAINED=1
   fi
 fi
 
@@ -421,6 +453,57 @@ TWIN_EOF2
   done
 fi
 
+# --- NEVER KILL A BODY THAT IS NOT THE CALLER'S OWN (#51) ---
+#
+# Further down, a session named "$NAME" that is already up gets killed so the guard brings
+# it back, in three situations: it is on another conversation than the target, the target
+# moved to the tip of a compacted chain, or this command runs in a desktop window (the
+# body's memory may predate it). That is the repair path for the caller's OWN body. Nothing
+# checked that the body WAS the caller's: any of the three, run against another body's
+# name (from inside a different body, from another conversation's window, from a plain
+# terminal), killed a live session this command did not start and had the guard bring it
+# back as something else.
+#
+# The session is the caller's own in exactly two provable cases: this command runs inside
+# it, or this command runs in a window of the very conversation it is running. Anything
+# else is a refusal, made HERE, before the guard, the plist or launchd are touched, and
+# the id file is put back to what it held when this run started.
+if [ -n "$RESUME_TARGET" ] && tmux has-session -t "$NAME" 2>/dev/null; then
+  body_pane="$(tmux display -p -t "$NAME" '#{pane_pid}' 2>/dev/null || true)"
+  body_id="$(ps -o command= -p "$body_pane" 2>/dev/null | grep -oE -- '--resume [a-f0-9-]+' | awk '{print $2}' || true)"
+  my_session=""
+  [ -n "${TMUX_PANE:-}" ] && my_session="$(tmux display -p '#{session_name}' 2>/dev/null || true)"
+  why=""
+  if [ "$body_id" != "$RESUME_TARGET" ]; then
+    why="it is running ${body_id:-a conversation it was not resumed onto}, and this install would restart it onto ${RESUME_TARGET}."
+  elif [ "${CLAUDE_CODE_ENTRYPOINT:-cli}" != "cli" ]; then
+    why="this command runs in a ${CLAUDE_CODE_ENTRYPOINT} window, and this install would restart the body to reload its memory."
+  fi
+  if [ -n "$why" ] && [ "$my_session" != "$NAME" ] && { [ -z "$body_id" ] || [ "$body_id" != "${CLAUDE_CODE_SESSION_ID:-}" ]; }; then
+    if [ "$SF_HAD" -eq 1 ]; then
+      [ "$(cat "$SESSION_FILE" 2>/dev/null || true)" = "$SF_BEFORE" ] || printf '%s\n' "$SF_BEFORE" > "$SESSION_FILE"
+    else
+      rm -f "$SESSION_FILE"
+    fi
+    [ -z "$PIN_REPLACED" ] || rm -f "$SESSION_FILE.replaced"
+    [ "$CHAINED" -eq 0 ] || rm -f "$SESSION_FILE.superseded"
+    cat >&2 <<NOTYOURS_EOF
+waterbear: REFUSING. "${NAME}" is a live body, and it is not the one this command runs in.
+
+  ${why}
+  either way that means killing its session, and the installer only does that to the
+  session it is run from, or to the body of the very conversation it is run from. this
+  is neither, so the body stays up and nothing was changed: no plist, no guard, and the
+  id file (${SESSION_FILE}) holds what it held before.
+
+  meant another body?           check CLAUDE_RC_NAME.
+  it IS yours, repair it?       run this from inside it:  tmux attach -t ${NAME}
+  replace what it is running?   take it down first, deliberately:  waterbear-uninstall ${NAME}
+  only restart it?              waterbear-restart ${NAME}
+NOTYOURS_EOF
+    exit 1
+  fi
+fi
 
 # --- locate deps now: launchd runs with a bare PATH, so bake the real dirs into the plist ---
 CLAUDE_BIN="$(command -v claude || true)"
