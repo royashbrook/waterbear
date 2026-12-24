@@ -75,6 +75,19 @@ decline() {
 mine="$(nearest_claude_pid || true)"
 
 if [ -n "${TMUX_PANE:-}" ] && command -v tmux >/dev/null 2>&1; then
+  # THE NAME MUST BE THIS SESSION'S OWN (#51). Every body shares one tmux server, and the
+  # first guard to boot seeds the server's GLOBAL environment with its own CLAUDE_RC_NAME.
+  # A session started by hand on that server (a plain `claude` for a quick trial) inherits
+  # the name without being the seat, passes the position check below (it IS the pane
+  # process), and writes its id over the seat's. The guard starts a body in a session
+  # named for the seat and puts the name in that session's own environment, so both must
+  # hold. When tmux cannot answer, the checks below are what is left.
+  sess="$(tmux display -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null || true)"
+  if [ -n "$sess" ]; then
+    [ "$sess" = "$name" ] || decline "tmux session \"$sess\" is not the seat's own session (CLAUDE_RC_NAME=$name)"
+    own="$(tmux show-environment -t "$TMUX_PANE" CLAUDE_RC_NAME 2>/dev/null || true)"
+    [ "$own" = "CLAUDE_RC_NAME=$name" ] || decline "CLAUDE_RC_NAME=$name is not in this tmux session's own environment (inherited from the server's global one)"
+  fi
   pane_pid="$(tmux display -p -t "$TMUX_PANE" '#{pane_pid}' 2>/dev/null || true)"
   if [ -n "$pane_pid" ] && [ -n "$mine" ]; then
     # The body is the process tmux started in the pane. Anything else that fires
