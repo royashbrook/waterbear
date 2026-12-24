@@ -163,6 +163,23 @@ remote control actually registered. Registration can fail on the way up during a
 update window (`/rc failed` in the status bar) while the session itself resumes fine, so the verb
 re-bounces once for that and stops with a real finding if it fails twice.
 
+That version guarantee holds for a **native install only**. The running version is read from the
+name of the process in the pane, and that name is the version only because the native installer
+names the binary by it. An npm or brew install runs as `node` or `claude`, so for those bodies:
+
+- `--list` prints the running version as `unknown` with a note, and does not flag DRIFT. It
+  cannot tell you whether that body is behind; restart it if in doubt.
+- A restart is **not** checked against the installed version. What is checked instead: a new pid,
+  a process named like a client (`node`, `claude`, or the name the body ran under before the
+  kill), a composer drawn on screen, and, after the 10 second settle wait, the same pid still
+  there under a client name. A pane that comes back holding anything else, or a client that is
+  gone again after the wait, is a failure (exit 1).
+- The closing line says which of two things happened. `is up ... with remote control registered`
+  is printed only when the registration line itself is on screen. Otherwise it reads `came back
+  ... NOT verified` and names the two things it did not establish, the version and the
+  registration: no `/rc failed` on screen is not the same as a registration seen. Both exit 0,
+  so read the line, and check the body from a remote surface when it says not verified.
+
 A body the remote surfaces list but cannot reach ("unable to reach the computer" in the desktop
 app, while the session is idle and healthy in tmux) is a registration problem, and the cost of
 each fix is different, so take them in order. First a plain `scripts/waterbear-restart <name>`:

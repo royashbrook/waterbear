@@ -13,9 +13,13 @@
 // The checks, by the issue they pin:
 //   #48  --self on the body the caller is running inside: the caller's own turn is in
 //        flight by definition, so that check is skipped for it. a busy composer still
-//        refuses, and so does a turn in flight in any OTHER body.
+//        refuses, and so does a turn in flight in any OTHER body. "the caller's body" is
+//        TMUX_PANE and nothing else: missing, unknown, or a session with a second pane or
+//        window is refused.
 //   #39  a client that is not named by its version (npm, brew): --list says the version is
-//        unknown and does not call it drift, and a restart is confirmed by the new pid.
+//        unknown and does not call it drift. a restart counts as back only for a process
+//        named like a client with a composer on screen that is still there after the settle
+//        wait, and says "registered" only when the registration line is on screen.
 //        a native body is still held to the installed version.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -210,8 +214,33 @@ exec "$1" "$3"
       const before = pane("npm", "#{pane_pid}");
       const r = await run(["npm"]);
       const after = pane("npm", "#{pane_pid}");
-      check("#39 restart of a non-native body is confirmed by the new pid (0), and says the version is unknown",
-        r.status === 0 && after !== "" && after !== before && /unknown/.test(r.out) && !new RegExp("up on " + INSTALLED.replaceAll(".", "\\.")).test(r.out), { ...r, before, after });
+      check("#39 a non-native body that comes back as a client with no registration line on screen: 0, and the output says came back, version and registration NOT verified",
+        r.status === 0 && after !== "" && after !== before && /came back/.test(r.out) && /NOT verified/.test(r.out) && !/remote control registered/.test(r.out)
+        && !new RegExp("up on " + INSTALLED.replaceAll(".", "\\.")).test(r.out), { ...r, before, after });
+    }
+    await body("npmrc", "node", "idle", "node", "rc");
+    {
+      const r = await run(["npmrc"]);
+      check("#39 a non-native body that comes back with its registration line on screen: 0, remote control registered, version still unknown",
+        r.status === 0 && /remote control registered/.test(r.out) && /unknown/.test(r.out) && !/NOT verified/.test(r.out), r);
+    }
+    await body("bare", "node", "idle", "sleep", "bare");
+    {
+      const r = await run(["bare"]);
+      check("#39 a non-native body that comes back as a bare process, no client on screen, is a failure (1), never \"registered\"",
+        r.status === 1 && /no client/.test(r.err) && !/registered|resuming/.test(r.out), r);
+    }
+    await body("blank", "node", "idle", "node", "bare");
+    {
+      const r = await run(["blank"]);
+      check("#39 the right process name with no composer on screen is not a client either (1)",
+        r.status === 1 && /no client/.test(r.err) && !/registered|resuming/.test(r.out), r);
+    }
+    await body("dies", "node", "idle", "node", "idle", 0.7);
+    {
+      const r = await run(["dies"]);
+      check("#39 a non-native client that is gone again by the end of the settle wait is a failure (1)",
+        r.status === 1 && /did not survive/.test(r.err) && !/registered|resuming/.test(r.out), r);
     }
     {
       const r = await run(["stale"]);
@@ -231,5 +260,5 @@ exec "$1" "$3"
     fs.rmSync(T, { recursive: true, force: true });
   }
   if (failures) { console.log("restart checks: " + failures + " failed"); process.exit(1); }
-  console.log("restart ok: --self passes its own turn, a non-native client is version unknown and restarts on a new pid");
+  console.log("restart ok: --self passes its own turn from its own pane only; a non-native client is version unknown, and back only when a client is seen and stays");
 }

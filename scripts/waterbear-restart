@@ -74,9 +74,13 @@ pane_pid() { tmux list-panes -t "$1" -F '#{pane_pid}' 2>/dev/null | head -1; }
 # version (~/.local/share/claude/versions/2.1.257 runs as process name "2.1.257"). an npm or
 # brew install reports "node"/"claude" here, which says nothing about the version (#39). so
 # a name that is not version-shaped is never compared: --list prints the version as unknown
-# and does not call it drift, and bounce() confirms that body by its new pid alone.
+# and does not call it drift, and bounce() has to recognise that body some other way.
 pane_ver() { tmux list-panes -t "$1" -F '#{pane_current_command}' 2>/dev/null | head -1; }
 is_ver() { case "$1" in [0-9]*.[0-9]*) return 0 ;; *) return 1 ;; esac; }
+# is $1 a name a non-native client runs under? node (npm), claude (brew), or the very name
+# this body ran under before the kill ($2: a wrapper, another runtime). any other name is
+# something else sitting in the pane: a shell, a wrapper that never got to the client.
+is_client() { case "$1" in "") return 1 ;; node|claude) return 0 ;; esac; [ "$1" = "$2" ]; }
 
 # the composer rule and every keystroke that types text live in waterbear-pane (one copy,
 # one lock per body). "Press up to edit queued messages", the placeholder for an empty
@@ -84,6 +88,9 @@ is_ver() { case "$1" in [0-9]*.[0-9]*) return 0 ;; *) return 1 ;; esac; }
 # turn-state check below still refuses to kill mid-turn.
 PANE="$(dirname "$0")/waterbear-pane"
 composer_idle() { "$PANE" --state "$1" >/dev/null 2>&1; }
+# a composer is on screen, empty (0) or not (1): the client has drawn its own screen
+composer_shown() { "$PANE" --state "$1" >/dev/null 2>&1; [ $? -le 1 ]; }
+rc_seen()        { tmux capture-pane -p -t "$1" 2>/dev/null | grep -q 'remote-control is active' || [ -n "$(rc_url "$1")" ]; }
 turn_in_flight() { tmux capture-pane -p -t "$1" 2>/dev/null | grep -q 'esc to interrupt'; }
 rc_failed()      { tmux capture-pane -p -t "$1" 2>/dev/null | grep -v '^$' | tail -3 | grep -q '/rc failed'; }
 rc_url()         { tmux capture-pane -p -t "$1" 2>/dev/null | grep -oE 'https://claude\.ai/code/session_[A-Za-z0-9]+' | tail -1; }
@@ -202,10 +209,14 @@ tmux has-session -t "$NAME" 2>/dev/null || {
 
 # kill the client, wait for a NEW pid on the INSTALLED version. returns 1 on timeout.
 # a client that was not named by its version before the kill (#39) cannot show one after it
-# either: that body is confirmed by the new pid alone, and UP says the version is unknown.
+# either, and a new pid alone proves nothing: anything the guard put in the pane has one.
+# that body counts as back only when the new process runs under a client name (is_client)
+# AND has drawn a composer. BACK_PID and BACK_NAME record what was seen, for survived().
+# what this does NOT establish is the version: UP says so.
 # a body that WAS named by its version is held to the installed one, as before, so the
 # shell tmux starts the client through is never taken for a non-native client.
 UP="on $INSTALLED"
+BACK_PID=""; BACK_NAME=""
 bounce() {
   local old oldver new ver i
   old="$(pane_pid "$NAME")"; oldver="$(pane_ver "$NAME")"
@@ -228,15 +239,19 @@ bounce() {
       if [ "$ver" = "$INSTALLED" ]; then
         echo "  back: pid $old -> $new, running $ver"
         return 0
-      elif ! is_ver "$oldver" && [ -n "$ver" ] && ! is_ver "$ver"; then
+      elif ! is_ver "$oldver" && is_client "$ver" "$oldver" && composer_shown "$NAME"; then
         UP="with its version unknown (non-native install, the client is not named by its version)"
-        echo "  back: pid $old -> $new, running version unknown (non-native install)"
+        BACK_PID="$new"; BACK_NAME="$ver"
+        echo "  back: pid $old -> $new, a client named '$ver' with its composer on screen, version unknown (non-native install)"
         return 0
       fi
     fi
   done
-  if is_ver "$oldver"; then ver="on $INSTALLED"; else ver="pid"; fi
-  echo "waterbear-restart: killed $old but no new pane $ver after 90s. read the guard before reloading anything: launchctl print gui/$(id -u)/com.${USER_NAME}.claude-rc.${NAME}" >&2
+  if ! is_ver "$oldver"; then
+    echo "waterbear-restart: killed $old but no client came back in '$NAME' within 90s: that takes a new pid, a process named like the client (node, claude, or '$oldver' as before), and its composer on screen. the pane now holds pid ${new:-none} running '${ver:-nothing}'. read the pane and the guard before reloading anything: launchctl print gui/$(id -u)/com.${USER_NAME}.claude-rc.${NAME}" >&2
+    return 1
+  fi
+  echo "waterbear-restart: killed $old but no new pane on $INSTALLED after 90s. read the guard before reloading anything: launchctl print gui/$(id -u)/com.${USER_NAME}.claude-rc.${NAME}" >&2
   return 1
 }
 
@@ -270,11 +285,25 @@ bounce || exit 1
 # registration fails (it does during a desktop-app update window: "/rc failed" in the status
 # bar), and a body without rc is invisible from every remote surface. one automatic re-bounce
 # covers the common case; a second failure is a real finding, stop and read.
+#
+# a non-native body was recognised by a name and a composer, which is weaker than a binary
+# named by its version, so it is looked at again after the settle wait: the same pid, still
+# under a client name. a client that started and died is not "back".
+survived() {
+  [ -n "$BACK_PID" ] || return 0
+  local pid name
+  pid="$(pane_pid "$NAME")"; name="$(pane_ver "$NAME")"
+  [ "$pid" = "$BACK_PID" ] && is_client "$name" "$BACK_NAME" && return 0
+  echo "waterbear-restart: '$NAME' came back as pid $BACK_PID ('$BACK_NAME') but did not survive the 10s settle wait: the pane now holds pid ${pid:-none} running '${name:-nothing}'. read the pane and /tmp/com.${USER_NAME}.claude-rc.${NAME}.err" >&2
+  return 1
+}
 sleep 10
+survived || exit 1
 if rc_failed "$NAME"; then
   echo "  remote control did not register on the way up, bouncing once more"
   bounce || exit 1
   sleep 10
+  survived || exit 1
   if rc_failed "$NAME"; then
     echo "waterbear-restart: '$NAME' is up $UP but remote control failed twice. type /rc in that session, or read /tmp/com.${USER_NAME}.claude-rc.${NAME}.err" >&2
     exit 4
@@ -290,4 +319,14 @@ if [ "$RC_RESET" -eq 1 ]; then
     exit 5
   fi
 fi
-echo "waterbear-restart: $NAME is up $UP with remote control registered, resuming its conversation."
+# a native body: the binary named by the installed version is running and the screen shows
+# no "/rc failed". a non-native body has neither a version nor that binary name to go on, so
+# "registered" is said only when the registration line itself is on screen, and otherwise
+# the line says what was seen and what was not checked.
+if [ -z "$BACK_PID" ]; then
+  echo "waterbear-restart: $NAME is up $UP with remote control registered, resuming its conversation."
+elif rc_seen "$NAME"; then
+  echo "waterbear-restart: $NAME is up $UP, pid $BACK_PID, with remote control registered (its registration line is on screen), resuming its conversation."
+else
+  echo "waterbear-restart: $NAME came back: pid $BACK_PID, a client named '$BACK_NAME', composer on screen, still there after the settle wait. NOT verified: its version (non-native install) and its remote control registration (no '/rc failed' on screen, but no registration line either). check that it is reachable from a remote surface."
+fi
