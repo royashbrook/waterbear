@@ -49,10 +49,12 @@ EOF
 # and a mistyped `--dryrun` both used to remove the body.
 UNKNOWN=""
 WANT_HELP=0
+WANT_STOP=0
+WANT_FORGET=0
 for a in "${@:2}"; do
   case "$a" in
-    --forget)   MODE=forget ;;
-    --stop)     MODE=stop ;;
+    --forget)   MODE=forget; WANT_FORGET=1 ;;
+    --stop)     MODE=stop; WANT_STOP=1 ;;
     --dry-run)  DRY=1 ;;
     --self)     FORCE_SELF=1 ;;
     -h|--help)  WANT_HELP=1 ;;
@@ -68,6 +70,12 @@ fi
 if [ -n "$UNKNOWN" ]; then
   echo "waterbear-uninstall: i do not know$UNKNOWN. nothing was changed." >&2
   usage >&2
+  exit 64
+fi
+# --stop keeps everything and --forget throws the most away. given both, the last one typed
+# used to win, so the same two words did opposite things in the other order.
+if [ "$WANT_STOP" -eq 1 ] && [ "$WANT_FORGET" -eq 1 ]; then
+  echo "waterbear-uninstall: --stop and --forget are different teardowns, pick one. nothing was changed." >&2
   exit 64
 fi
 
@@ -96,7 +104,7 @@ if [ -f "$PLIST" ]; then
 fi
 
 run() {
-  if [ "$DRY" -eq 1 ]; then printf 'would: %s\n' "$*"; else eval "$@"; fi
+  if [ "$DRY" -eq 1 ]; then printf 'would: %s\n' "$*"; else "$@"; fi
 }
 
 # Tearing down the body you are speaking from ends this process partway through,
@@ -132,7 +140,7 @@ echo
 # launchd first. It is the thing that RESPAWNS, so killing tmux while it is still
 # loaded just hands you a fresh body a second later.
 if launchctl print "gui/$(id -u)/${LABEL}" >/dev/null 2>&1; then
-  run "launchctl bootout gui/$(id -u)/${LABEL}"
+  run launchctl bootout "gui/$(id -u)/${LABEL}"
   did "stopped the LaunchAgent"
 else
   echo "  LaunchAgent was not loaded"
@@ -146,16 +154,24 @@ if [ "$MODE" = "stop" ]; then
 fi
 
 if [ -f "$PLIST" ]; then
-  run "rm -f '$PLIST'"
+  run rm -f "$PLIST"
   did "removed $PLIST"
 else
   echo "  no plist at $PLIST"
 fi
 
-# "=" makes tmux match the name exactly. a bare name also matches the START of a session name,
-# so tearing down `work` while it was down killed `work2`.
-if tmux has-session -t "=$NAME" 2>/dev/null; then
-  run "tmux kill-session -t '=$NAME'"
+# the session is found by comparing names, never by handing the name to tmux as a target. a
+# target is a small language: a bare name also matches the START of a session name (taking
+# down `work` while it was down killed `work2`), and `work:0`, `work:` and `work.0` all name a
+# window or pane of `work`. so the name must equal a listed session name, and the kill goes to
+# that session's id.
+SID=""
+# id first: an id has no space in it, so the rest of the line is the name, spaces and all.
+while read -r sid sname; do
+  if [ "$sname" = "$NAME" ]; then SID="$sid"; fi
+done < <(tmux list-sessions -F '#{session_id} #{session_name}' 2>/dev/null || true)
+if [ -n "$SID" ]; then
+  run tmux kill-session -t "$SID"
   did "killed the tmux session"
 else
   echo "  no tmux session named $NAME"
@@ -164,14 +180,14 @@ fi
 echo
 if [ "$MODE" = "forget" ]; then
   if [ -f "$IDFILE" ]; then
-    run "rm -f '$IDFILE'"
+    run rm -f "$IDFILE"
     did "FORGOT the resume pointer ($IDFILE)."
     echo "  that conversation's transcript is still on disk, but nothing names it any more."
   else
     echo "  no resume pointer to forget ($IDFILE)"
   fi
   if [ -n "$DB_OFF" ] && [ -f "$DB_OFF" ]; then
-    run "rm -f '$DB_OFF'"
+    run rm -f "$DB_OFF"
     did "removed the doorbell offset sidecar ($DB_OFF). the signal file was not touched."
   fi
 else

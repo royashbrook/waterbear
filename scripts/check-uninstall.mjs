@@ -31,7 +31,7 @@ const bin = T + "/bin", home = T + "/home", sock = T + "/s", calls = T + "/launc
 const agents = home + "/Library/LaunchAgents";
 for (const d of [bin, agents, home + "/.claude"]) fs.mkdirSync(d, { recursive: true });
 const MARK = "# waterbear test stub";
-fs.writeFileSync(bin + "/launchctl", `#!/bin/bash\n${MARK}\nprintf '%s\\n' "$*" >> '${calls}'\n[ "$1" = print ] && [ -f '${T}/loaded' ] && exit 0\n[ "$1" = print ] && exit 1\nexit 0\n`, { mode: 0o755 });
+fs.writeFileSync(bin + "/launchctl", `#!/bin/bash\n${MARK}\nprintf '%s\\n' "$*" >> '${calls}'\nif [ "$1" = print ]; then while read -r l; do [ "$l" = "$2" ] && exit 0; done < '${T}/loaded' 2>/dev/null; exit 1; fi\nexit 0\n`, { mode: 0o755 });
 fs.writeFileSync(bin + "/tmux", `#!/bin/bash\n${MARK}\nexec '${realTmux}' -S '${sock}' -f /dev/null "$@"\n`, { mode: 0o755 });
 for (const tool of ["id", "rm", "cat", "plutil", "dirname", "basename"]) {
   const p = which(tool); if (p) fs.symlinkSync(p, bin + "/" + tool);
@@ -39,6 +39,7 @@ for (const tool of ["id", "rm", "cat", "plutil", "dirname", "basename"]) {
 const env = { PATH: bin, HOME: home, TMPDIR: T, TERM: "xterm-256color" };
 const tmux = (...a) => spawnSync(realTmux, ["-S", sock, "-f", "/dev/null", ...a], { encoding: "utf8" });
 const user = execFileSync("/usr/bin/id", ["-un"], { encoding: "utf8" }).trim();
+const uid = execFileSync("/usr/bin/id", ["-u"], { encoding: "utf8" }).trim();
 const plistOf = (name) => `${agents}/com.${user}.claude-rc.${name}.plist`;
 const idFile = (name) => `${home}/.claude/rc-session-${name}`;
 
@@ -58,13 +59,16 @@ const fresh = (...names) => {
   for (const f of fs.readdirSync(agents)) fs.rmSync(agents + "/" + f);
   fs.rmSync(calls, { force: true }); fs.rmSync(T + "/loaded", { force: true });
   for (const n of names) {
-    tmux("new-session", "-d", "-s", n, "/bin/sleep 600");
+    const made = tmux("new-session", "-d", "-s", n, "/bin/sleep 600");
+    // a fixture that did not come up would make "the session is gone" pass for the wrong reason
+    if (made.status !== 0 || !alive(n)) { console.log(`uninstall checks FAILED: could not start the fixture session ${n}: ${made.stderr}`); process.exit(1); }
     fs.writeFileSync(plistOf(n), "<plist/>");
     fs.writeFileSync(idFile(n), "id-of-" + n);
   }
-  fs.writeFileSync(T + "/loaded", "");
+  // the stub answers "loaded" only for the labels of the bodies set up here
+  fs.writeFileSync(T + "/loaded", names.map((n) => `gui/${uid}/com.${user}.claude-rc.${n}\n`).join(""));
 };
-const alive = (n) => tmux("has-session", "-t", "=" + n).status === 0;
+const alive = (n) => tmux("list-sessions", "-F", "#{session_name}").stdout.split("\n").includes(n);
 const launchctl = () => { try { return fs.readFileSync(calls, "utf8"); } catch { return ""; } };
 const changed = () => /bootout/.test(launchctl());
 
@@ -105,6 +109,24 @@ try {
     const r = run("work");
     check("tearing down `work` while it is down does not kill `work2`", r.status === 0 && alive("work2") && !fs.existsSync(plistOf("work")) && fs.existsSync(plistOf("work2")),
       { status: r.status, work2: alive("work2"), out: r.stdout.slice(0, 300) });
+  }
+  for (const target of ["work:0", "work:", "work.0", "=work", "wor"]) {
+    fresh("work");
+    const r = run(target);
+    check(`a name that is really a tmux target (${target}) does not reach the session work`, untouched("work"),
+      { status: r.status, alive: alive("work"), plist: fs.existsSync(plistOf("work")), launchctl: launchctl(), out: (r.stdout + r.stderr).slice(0, 200) });
+  }
+  for (const pair of [["--stop", "--forget"], ["--forget", "--stop"]]) {
+    fresh("work");
+    const r = run("work", ...pair);
+    check(`${pair.join(" ")} together is refused before anything is touched`, r.status !== 0 && untouched("work"),
+      { status: r.status, alive: alive("work"), plist: fs.existsSync(plistOf("work")), idfile: fs.existsSync(idFile("work")), launchctl: launchctl() });
+  }
+  for (const args of [["--forget", "--help"], ["--stop", "--help"]]) {
+    fresh("work");
+    const r = run("work", ...args);
+    check(`${args.join(" ")} prints the usage and touches nothing`, r.status === 0 && untouched("work") && launchctl() === "",
+      { status: r.status, launchctl: launchctl() });
   }
   {
     fresh("work");
