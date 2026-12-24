@@ -13,8 +13,7 @@
 #   FORGET   REMOVE, plus delete the resume pointer. This is the destructive one.
 #
 # THE FILE THAT MUST SURVIVE. `~/.claude/rc-session-<name>` reads like a name file
-# and is not one: it holds a SESSION ID. It is the only pointer from "the seat
-# called kai" to "the conversation kai has been having", and nothing regenerates
+# and is not one: it holds a SESSION ID. It is the only pointer from "# called work" to "the conversation work has been having", and nothing regenerates
 # it, because the id is minted by a session that no longer exists. Deleting it
 # during cleanup looks like tidying and is data loss: the transcript stays on disk
 # but nothing knows which of hundreds of files it is. So a plain teardown keeps it,
@@ -29,17 +28,8 @@ MODE=remove
 DRY=0
 FORCE_SELF=0
 
-for a in "$@"; do
-  case "$a" in
-    --forget)   MODE=forget ;;
-    --stop)     MODE=stop ;;
-    --dry-run)  DRY=1 ;;
-    --self)     FORCE_SELF=1 ;;
-  esac
-done
-
-if [ -z "$NAME" ] || [ "${NAME:0:2}" = "--" ]; then
-  cat >&2 <<'EOF'
+usage() {
+  cat <<'EOF'
 usage: waterbear-uninstall <name> [--stop|--forget] [--self] [--dry-run]
 
   (default)   stop the guard, remove the LaunchAgent, kill the tmux session.
@@ -50,8 +40,35 @@ usage: waterbear-uninstall <name> [--stop|--forget] [--self] [--dry-run]
               unreachable: its transcript stays on disk with nothing naming it.
   --self      allow tearing down the body you are running inside.
   --dry-run   print what would happen, change nothing.
+  --help      print this and change nothing.
 EOF
+}
+
+# every argument after the name is read before anything is touched, and one this script does
+# not know stops it. the default mode is a teardown, so an ignored flag is a teardown: `--help`
+# and a mistyped `--dryrun` both used to remove the body.
+UNKNOWN=""
+WANT_HELP=0
+for a in "${@:2}"; do
+  case "$a" in
+    --forget)   MODE=forget ;;
+    --stop)     MODE=stop ;;
+    --dry-run)  DRY=1 ;;
+    --self)     FORCE_SELF=1 ;;
+    -h|--help)  WANT_HELP=1 ;;
+    *)          UNKNOWN="$UNKNOWN $a" ;;
+  esac
+done
+case "$NAME" in -h|--help) usage; exit 0 ;; esac
+if [ "$WANT_HELP" -eq 1 ]; then usage; exit 0; fi
+if [ -z "$NAME" ] || [ "${NAME:0:1}" = "-" ]; then
+  usage >&2
   exit 1
+fi
+if [ -n "$UNKNOWN" ]; then
+  echo "waterbear-uninstall: i do not know$UNKNOWN. nothing was changed." >&2
+  usage >&2
+  exit 64
 fi
 
 USER_NAME="$(id -un)"
@@ -59,9 +76,9 @@ LABEL="com.${USER_NAME}.claude-rc.${NAME}"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 # CLAUDE_RC_SESSION_FILE is ambient inside every waterbear body, so honoring it unconditionally
 # points ANY uninstall run from inside a body at the CALLER'S pointer: `waterbear-uninstall other
-# --forget` from theo's session would delete theo's conversation while claiming to forget other's
-# (found live 2026-08-06, the #27 ambient-identity leak class). the env override is only meaningful
-# when the seat being torn down IS the seat whose env this is.
+# --forget` from inside another body would delete that body's conversation while claiming to forget other's
+# (#27). the env override is only meaningful
+# when the body being torn down IS the body whose env this is.
 if [ -n "${CLAUDE_RC_SESSION_FILE:-}" ] && [ "${CLAUDE_RC_NAME:-}" = "$NAME" ]; then
   IDFILE="$CLAUDE_RC_SESSION_FILE"
 else
@@ -105,7 +122,7 @@ fi
 
 # DRY is 0/1, never empty, so ${DRY:+...} expanded on EVERY run and the banner claimed dry-run
 # while really deleting (and a real --dry-run printed past-tense "removed ..." below): a safety
-# label wrong in both directions (theo floor find, 2026-08-06). tag from an actual test, and
+# label wrong in both directions. tag from an actual test, and
 # `did` speaks in the right tense for action lines (run() already guards the actions themselves).
 dtag=""; [ "$DRY" -eq 1 ] && dtag=", dry-run"
 did() { if [ "$DRY" -eq 1 ]; then echo "  would: $*"; else echo "  $*"; fi; }
@@ -135,8 +152,10 @@ else
   echo "  no plist at $PLIST"
 fi
 
-if tmux has-session -t "$NAME" 2>/dev/null; then
-  run "tmux kill-session -t '$NAME'"
+# "=" makes tmux match the name exactly. a bare name also matches the START of a session name,
+# so tearing down `work` while it was down killed `work2`.
+if tmux has-session -t "=$NAME" 2>/dev/null; then
+  run "tmux kill-session -t '=$NAME'"
   did "killed the tmux session"
 else
   echo "  no tmux session named $NAME"
