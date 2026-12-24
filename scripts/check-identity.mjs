@@ -1,0 +1,278 @@
+// check-identity.mjs -- live checks that one body's identity never lands on another (#51).
+//
+// All bodies share one tmux server. The first guard to boot seeds the server's GLOBAL
+// environment with its own CLAUDE_RC_* values, every guard injects its own values into its
+// session's environment, and anything started in either place carries them. Two real
+// scripts act on those values, and a third one could have noticed:
+//
+//   the capture hook   wrote a hand-started session's id into the seat's id file
+//   the installer      run from inside body A with only CLAUDE_RC_NAME=B set, wrote A's
+//                      title, folder and id file into B's plist, and then KILLED B's live
+//                      session because it was not on the conversation A's values named
+//   the doctor         called an id file healthy while it pointed at a transcript in
+//                      another body's project folder
+//
+// The installer kills a session in three situations (the body is on another conversation
+// than the recorded id, the recorded conversation has a newer tip, or the command runs in
+// a desktop window). Each is checked here from a caller that is NOT that body: it must be
+// a refusal that changes nothing, never a kill.
+//
+// Everything runs against a private tmux server (its own socket, killed at the end) and a
+// temp HOME, through a stub `tmux` on PATH that points every call at the private socket
+// and a stub `launchctl` that only writes down what it was asked. Nothing here touches a
+// real session, a real LaunchAgent or a real id file.
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const installer = path.join(here, "waterbear-install");
+const hook = path.join(here, "rc-session-capture-hook");
+const doctor = path.join(here, "waterbear-doctor");
+
+const found = (cmd) => (spawnSync("/bin/sh", ["-c", "command -v " + cmd], { encoding: "utf8" }).stdout || "").trim();
+const realTmux = found("tmux");
+if (!realTmux) {
+  // a skip is a pass nobody ran. the test job sets WB_REQUIRE_TMUX=1 so it cannot happen there.
+  if (process.env.WB_REQUIRE_TMUX === "1") {
+    console.log("identity checks FAILED: WB_REQUIRE_TMUX=1 and no tmux on PATH");
+    process.exit(1);
+  }
+  console.log("identity checks SKIPPED: no tmux on PATH (they need a private tmux server)");
+  process.exit(0);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const base = fs.existsSync("/private/tmp") ? "/private/tmp" : os.tmpdir();
+const T = fs.mkdtempSync(path.join(base, "wbid-"));
+const sock = T + "/s", bin = T + "/bin", home = T + "/home";
+const agents = home + "/Library/LaunchAgents", projects = home + "/.claude/projects";
+const dirA = T + "/dira", dirB = T + "/dirb";
+const user = os.userInfo().username.toLowerCase().replace(/[^a-z0-9]/g, "");
+const plistOf = (name) => `${agents}/com.${user}.claude-rc.${name}.plist`;
+const idFile = (name) => `${home}/.claude/rc-session-${name}`;
+const projDir = (dir) => projects + "/" + dir.replace(/[/.]/g, "-");
+const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8") : null);
+const id = (f) => (read(f) ?? "").trim();
+// the caller's environment, built from nothing: this file may itself be run from inside a body
+const env = { PATH: bin + ":/usr/bin:/bin", HOME: home, TMPDIR: T, SHELL: "/bin/sh", TERM: "xterm-256color" };
+// EVERY tmux call carries that environment, not this process's: tmux starts a new pane with
+// the PATH of the client that asked for it, so a call made with the real PATH would run the
+// real `launchctl` and the real `claude` inside the pane instead of the stubs.
+const real = (...args) => spawnSync(realTmux, ["-S", sock, ...args], { env, encoding: "utf8" });
+
+let failures = 0;
+const check = (name, ok, detail) => {
+  if (ok) console.log("ok   " + name);
+  else { failures++; console.log("FAIL " + name + (detail === undefined ? "" : ": " + JSON.stringify(detail, null, 1))); }
+};
+
+const IDA = randomUUID(), IDB = randomUUID(), IDB2 = randomUUID(), IDC = randomUUID(), IDT = randomUUID(), IDX = randomUUID();
+const transcript = (dir, sid, body = "") => {
+  fs.mkdirSync(projDir(dir), { recursive: true });
+  fs.writeFileSync(`${projDir(dir)}/${sid}.jsonl`, JSON.stringify({ sessionId: sid }) + "\n" + body);
+};
+// a plist as the installer writes it
+const writePlist = (name, title, dir) => fs.writeFileSync(plistOf(name), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>            <string>com.${user}.claude-rc.${name}</string>
+  <key>ProgramArguments</key> <array><string>${home}/.local/bin/claude-rc-keepalive</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CLAUDE_RC_NAME</key>        <string>${name}</string>
+    <key>CLAUDE_RC_TITLE</key>       <string>${title}</string>
+    <key>CLAUDE_RC_NO_TITLE</key>    <string>0</string>
+    <key>CLAUDE_RC_DIR</key>         <string>${dir}</string>
+    <key>CLAUDE_RC_WAKE</key>        <string>wake ${name}</string>
+    <key>CLAUDE_RC_RESUME</key>      <string>1</string>
+    <key>CLAUDE_RC_RESUME_WAKE</key> <string></string>
+    <key>CLAUDE_RC_DOORBELL</key>    <string></string>
+    <key>CLAUDE_RC_WRAP</key>        <string></string>
+    <key>CLAUDE_RC_ARGS</key>        <string></string>
+    <key>HOME</key>                  <string>${home}</string>
+  </dict>
+</dict>
+</plist>
+`);
+const plistVal = (name, key) => (spawnSync("/usr/bin/plutil", ["-extract", "EnvironmentVariables." + key, "raw", plistOf(name)], { encoding: "utf8" }).stdout || "").trim();
+// a session as a guard starts it: every identity var in the session's own environment
+const guardEnv = (name, title, dir) => ["NAME=" + name, "TITLE=" + title, "NO_TITLE=0", "DIR=" + dir, "WAKE=wake " + name, "RESUME=1",
+  "RESUME_WAKE=", "DOORBELL=", "SESSION_FILE=" + idFile(name), "WRAP=", "ARGS="].flatMap((kv) => ["-e", "CLAUDE_RC_" + kv]);
+const alive = (name) => real("has-session", "-t", "=" + name).status === 0;
+// body B, live, resumed onto IDB: back to a known state before every case, so each case
+// fails by itself on a tree without the fix (where the case before it killed the session)
+const resetB = () => {
+  if (!alive("seatb")) real("new-session", "-d", "-s", "seatb", "-c", dirB, ...guardEnv("seatb", "Seat B", dirB), `bash -c 'sleep 600; :' claude --resume ${IDB}`);
+  writePlist("seatb", "Seat B", dirB);
+  fs.writeFileSync(idFile("seata"), IDA + "\n");
+  fs.writeFileSync(idFile("seatb"), IDB + "\n");
+  for (const f of fs.readdirSync(home + "/.claude")) if (/^rc-session-seat[ab]\./.test(f)) fs.rmSync(home + "/.claude/" + f);
+  fs.rmSync(T + "/launchctl-calls", { force: true });
+};
+const launchctlCalls = () => read(T + "/launchctl-calls") ?? "";
+
+let runs = 0;
+const sh = (s) => "'" + String(s).replaceAll("'", "'\\''") + "'";
+// run the installer from a window of a session of the private server: its environment is
+// that session's, exactly as an agent's shell inside a body sees it
+const fromInside = async (session, cwd, vars, args) => {
+  const r = T + "/run" + ++runs;
+  fs.writeFileSync(r + ".sh", ["#!/bin/bash", `export PATH=${sh(env.PATH)} HOME=${sh(home)}`,
+    // never run the installer unless the stubs are what it will find
+    `[ "$(command -v launchctl)" = ${sh(bin + "/launchctl")} ] && [ "$(command -v tmux)" = ${sh(bin + "/tmux")} ] && [ "$(command -v claude)" = ${sh(bin + "/claude")} ] || { echo 97 > ${sh(r + ".rc")}; exit 97; }`,
+    "cd " + sh(cwd), ...Object.entries(vars).map(([k, v]) => `export ${k}=${sh(v)}`),
+    `bash ${sh(installer)} ${args.map(sh).join(" ")} > ${sh(r + ".out")} 2> ${sh(r + ".err")}`, `echo $? > ${sh(r + ".rc")}`, ""].join("\n"));
+  real("new-window", "-d", "-t", session + ":", "bash " + sh(r + ".sh"));
+  for (const t0 = Date.now(); Date.now() - t0 < 60000 && !fs.existsSync(r + ".rc"); ) await sleep(50);
+  return { status: Number((read(r + ".rc") ?? "-1").trim()), stdout: read(r + ".out") ?? "", stderr: read(r + ".err") ?? "" };
+};
+// run it from a plain terminal or a desktop window: no tmux around the caller at all
+const fromOutside = (cwd, vars, args) => spawnSync("bash", [installer, ...args], { cwd, env: { ...env, ...vars }, encoding: "utf8" });
+const config = (out) => Object.fromEntries(out.split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+
+try {
+  for (const d of [bin, agents, home + "/.local/bin", home + "/.claude", dirA, dirB]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(bin + "/tmux", `#!/bin/bash\nexec '${realTmux}' -S '${sock}' "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(bin + "/launchctl", `#!/bin/bash\nprintf '%s\\n' "$*" >> '${T}/launchctl-calls'\nexit 0\n`, { mode: 0o755 });
+  // `claude` is bash under another name: the hook finds the body by a process NAMED claude
+  fs.symlinkSync("/bin/bash", bin + "/claude");
+  // the installer walks a compacted conversation with python3 when it finds one. use the one
+  // this machine really has, by path, so the chain check below is honest about being skipped.
+  const py = found("python3");
+  if (py) fs.symlinkSync(py, bin + "/python3");
+
+  for (const [dir, sid] of [[dirA, IDA], [dirB, IDB], [dirB, IDB2], [dirB, IDC]]) transcript(dir, sid);
+  writePlist("seata", "Seat A", dirA);
+
+  // body A boots first and seeds the server's global environment with its own values
+  const up = spawnSync(realTmux, ["-S", sock, "-f", "/dev/null", "new-session", "-d", "-s", "seata", "-c", dirA, ...guardEnv("seata", "Seat A", dirA), "sleep 600"], { env, encoding: "utf8" });
+  if (up.status !== 0) throw new Error("cannot start the private tmux server: " + up.stderr);
+  for (const [k, v] of [["NAME", "seata"], ["TITLE", "Seat A"], ["DIR", dirA], ["WAKE", "wake seata"], ["RESUME", "1"], ["SESSION_FILE", idFile("seata")]]) real("set-environment", "-g", "CLAUDE_RC_" + k, v);
+
+  // ---------------- the capture hook ----------------
+  // a session started in the pane by a process named claude, which fires the hook once
+  const fire = async (session, sessionEnv, sid) => {
+    const done = `${T}/hook-${session}.done`;
+    fs.writeFileSync(`${T}/hook-${session}.sh`, `CLAUDE_CODE_SESSION_ID=${sid} bash ${sh(hook)} </dev/null\necho $? > ${sh(done)}\nsleep 600\n`);
+    // by full path: only ever the stub
+    real("new-session", "-d", "-s", session, ...sessionEnv, `exec ${sh(bin + "/claude")} ${sh(`${T}/hook-${session}.sh`)}`);
+    for (const t0 = Date.now(); Date.now() - t0 < 15000 && !fs.existsSync(done); ) await sleep(50);
+    real("kill-session", "-t", "=" + session);
+    return (read(done) ?? "never ran").trim();
+  };
+  {
+    const rc = await fire("seath", ["-e", "CLAUDE_RC_NAME=seath"], IDX);
+    check("hook: a body's own session (named for the seat, the name in its own session environment) records its id",
+      rc === "0" && id(idFile("seath")) === IDX, { rc, got: id(idFile("seath")) });
+  }
+  {
+    fs.writeFileSync(idFile("seata"), IDA + "\n");
+    const rc = await fire("trial", [], IDX);                 // started by hand: the name reaches it only from the global environment
+    check("hook: a session started by hand, which has the seat's name only from the server's global environment, leaves the seat's id file alone",
+      rc === "0" && id(idFile("seata")) === IDA, { rc, got: id(idFile("seata")), want: IDA, declined: read(idFile("seata") + ".declined") });
+  }
+  {
+    fs.writeFileSync(idFile("seata"), IDA + "\n");
+    const rc = await fire("trial2", ["-e", "CLAUDE_RC_NAME=seata"], IDX);
+    check("hook: a session under another tmux name than the seat's leaves the seat's id file alone, even with the seat's name set for it",
+      rc === "0" && id(idFile("seata")) === IDA, { rc, got: id(idFile("seata")), want: IDA, declined: read(idFile("seata") + ".declined") });
+  }
+
+  // ---------------- the installer: whose values are these ----------------
+  resetB();
+  {
+    const r = await fromInside("seata", dirA, { CLAUDE_RC_NAME: "seatb" }, ["--print-config"]);
+    const c = config(r.stdout);
+    check("installer: run inside body A for body B with only the name set, it resolves B's own title, folder and id file, and says what it ignored",
+      c.NAME === "seatb" && c.TITLE === "Seat B" && c.WORKDIR === dirB && c.SESSION_FILE === idFile("seatb") && c.WAKE === "wake seatb"
+      && /ignoring CLAUDE_RC_TITLE/.test(r.stderr) && /ignoring CLAUDE_RC_DIR/.test(r.stderr) && /ignoring CLAUDE_RC_SESSION_FILE/.test(r.stderr), { c, err: r.stderr });
+  }
+  {
+    const r = await fromInside("seata", dirA, { CLAUDE_RC_NAME: "seatb", CLAUDE_RC_TITLE: "Renamed B" }, ["--print-config"]);
+    const c = config(r.stdout);
+    check("installer: a value passed for body B that differs from body A's still wins", c.TITLE === "Renamed B" && c.WORKDIR === dirB, { c, err: r.stderr });
+  }
+  {
+    const r = await fromInside("seata", dirA, {}, ["--print-config"]);
+    const c = config(r.stdout);
+    check("installer: a body repairing itself keeps its own values", c.NAME === "seata" && c.TITLE === "Seat A" && c.WORKDIR === dirA && c.SESSION_FILE === idFile("seata")
+      && !/ignoring/.test(r.stderr), { c, err: r.stderr });
+  }
+  resetB();
+  {
+    const r = await fromInside("seata", dirA, { CLAUDE_RC_NAME: "seatb", CLAUDE_CODE_SESSION_ID: IDA }, []);
+    check("installer: the full run inside body A for body B installs B as B: B's session up, B's plist B's, both id files as they were",
+      r.status === 0 && /not pinning/.test(r.stderr) && alive("seatb") && plistVal("seatb", "CLAUDE_RC_TITLE") === "Seat B" && plistVal("seatb", "CLAUDE_RC_DIR") === dirB
+      && id(idFile("seatb")) === IDB && id(idFile("seata")) === IDA,
+      { status: r.status, alive: alive("seatb"), title: plistVal("seatb", "CLAUDE_RC_TITLE"), dir: plistVal("seatb", "CLAUDE_RC_DIR"), b: id(idFile("seatb")), a: id(idFile("seata")), out: r.stdout, err: r.stderr });
+  }
+
+  // ---------------- the installer: never a kill of a body that is not the caller's ----------------
+  // each caller here is outside tmux (a plain terminal, a desktop window) and is not body B
+  const refused = (name, r, plistBefore) => check(name,
+    r.status !== 0 && /REFUSING/.test(r.stderr) && /seatb/.test(r.stderr) && alive("seatb") && read(plistOf("seatb")) === plistBefore && launchctlCalls() === "",
+    { status: r.status, alive: alive("seatb"), plistSame: read(plistOf("seatb")) === plistBefore, launchctl: launchctlCalls(), idfile: id(idFile("seatb")), out: r.stdout, err: r.stderr });
+  const forB = { CLAUDE_RC_NAME: "seatb", CLAUDE_RC_DIR: dirB, CLAUDE_RC_RESUME: "1" };
+  resetB();
+  {
+    fs.writeFileSync(idFile("seatb"), IDB2 + "\n");          // the recorded id is not the one the body was started on
+    const before = read(plistOf("seatb"));
+    const r = fromOutside(dirB, forB, ["--no-pin"]);
+    refused("installer: body B is on another conversation than its recorded id: refused, B stays up, nothing written", r, before);
+    check("installer: ... and the recorded id is still the recorded id", id(idFile("seatb")) === IDB2, id(idFile("seatb")));
+  }
+  resetB();
+  {
+    const before = read(plistOf("seatb"));
+    const r = fromOutside(dirB, { ...forB, CLAUDE_CODE_SESSION_ID: IDC }, []);   // another conversation's window, pinning itself over B
+    refused("installer: another conversation run against body B's name: refused, B stays up, nothing written", r, before);
+    check("installer: ... and B's id file is put back to B's conversation", id(idFile("seatb")) === IDB && !fs.existsSync(idFile("seatb") + ".replaced"),
+      { got: id(idFile("seatb")), want: IDB, replaced: read(idFile("seatb") + ".replaced") });
+  }
+  resetB();
+  if (!py) console.log("skip installer: the chain-tip case needs python3 (the installer follows a chain only when it has one)");
+  else {
+    transcript(dirB, IDT, JSON.stringify({ continues: IDB }) + "\n");   // IDT continues IDB: its opening lines name its parent
+    const before = read(plistOf("seatb"));
+    const r = fromOutside(dirB, forB, ["--no-pin"]);
+    refused("installer: body B's recorded conversation has a newer tip: refused, B stays up, nothing written", r, before);
+    check("installer: ... and B's id file still names what B is running, not the tip", id(idFile("seatb")) === IDB && !fs.existsSync(idFile("seatb") + ".superseded"),
+      { got: id(idFile("seatb")), want: IDB, tip: IDT });
+  }
+  fs.rmSync(`${projDir(dirB)}/${IDT}.jsonl`, { force: true });
+  resetB();
+  {
+    const before = read(plistOf("seatb"));
+    const r = fromOutside(dirB, { ...forB, CLAUDE_CODE_SESSION_ID: IDC, CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }, ["--no-pin"]);
+    refused("installer: a desktop window of ANOTHER conversation run against body B: refused, B stays up, nothing written", r, before);
+  }
+  resetB();
+  {
+    // the one restart from outside that stays: the caller IS a window of the conversation the body runs
+    const r = fromOutside(dirB, { ...forB, CLAUDE_CODE_SESSION_ID: IDB, CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }, ["--defer"]);
+    check("installer: a desktop window of the SAME conversation still restarts its own body", r.status === 0 && !alive("seatb") && id(idFile("seatb")) === IDB,
+      { status: r.status, alive: alive("seatb"), err: r.stderr });
+  }
+
+  // ---------------- the doctor ----------------
+  resetB();
+  {
+    const run = () => spawnSync("bash", [doctor, "seatb"], { env: { ...env, WB_SMALL_KB: "0" }, encoding: "utf8" });
+    const good = run();
+    fs.writeFileSync(idFile("seatb"), IDA + "\n");           // a real transcript, in body A's project folder
+    const bad = run();
+    check("doctor: an id file that names a transcript in the body's own project folder is healthy", good.status === 0, { out: good.stdout, err: good.stderr });
+    check("doctor: an id file that names a transcript under another folder than the body's own is flagged",
+      bad.status === 1 && /WRONG FOLDER/.test(bad.stdout) && bad.stdout.includes(path.basename(projDir(dirA))), { status: bad.status, out: bad.stdout, err: bad.stderr });
+  }
+} finally {
+  real("kill-server");
+  fs.rmSync(T, { recursive: true, force: true });
+}
+if (failures) { console.log("identity checks: " + failures + " failed"); process.exit(1); }
+console.log("identity ok: a session that is not the seat's own never writes the seat's id file, an install for another body takes nothing from the caller's, and no body is killed by a caller that is not it");
