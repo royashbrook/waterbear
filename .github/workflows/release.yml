@@ -30,7 +30,10 @@ concurrency:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # the same host the tool supports and the test job runs on. the suite drives launchd-shaped
+    # stubs, plutil, ps and a private tmux server, and on a linux image it is testing a host
+    # nobody runs this on: it failed there on a mkdir that reports success after losing a race.
+    runs-on: macos-latest
     steps:
       # full history + tags: the version IS the tag plus the commit count, and a
       # shallow clone has neither, so it would silently compute something wrong.
@@ -78,7 +81,12 @@ jobs:
             console.log("stamped " + v + " into package.json + SKILL.md");
           '
 
+      # no tmux means the pane, restart, identity and uninstall checks skip. a release must not
+      # go out on skipped checks, so tmux is installed and a skip is a failure.
+      - run: brew install tmux
       - run: npm test
+        env:
+          WB_REQUIRE_TMUX: 1
 
       - name: already published?
         id: pub
