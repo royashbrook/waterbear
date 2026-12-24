@@ -269,12 +269,18 @@ if [ -n "${FOREIGN_BODY:-}" ] && [ "$NO_PIN" -eq 0 ] && [ "$FORCE_PIN" -eq 0 ] &
   NO_PIN=1
   echo "waterbear: not pinning this session's conversation: it is the \"$FOREIGN_BODY\" body's, and this install is for \"$NAME\" (--pin forces it)" >&2
 fi
-# what the id file held before this run, so a refusal further down can put it back
-SF_HAD=0; SF_BEFORE=""; CHAINED=0
-if [ -f "$SESSION_FILE" ]; then SF_HAD=1; SF_BEFORE="$(cat "$SESSION_FILE" 2>/dev/null || true)"; fi
+# NOTHING IS WRITTEN HERE (#51). The pin, and the chain further down, used to write the id
+# file as they went, ahead of the checks that can still refuse (the folder, the singleton
+# rule, a live body that is not the caller's). A refused run then left the caller's
+# conversation pinned in another body's id file, with the notes beside it (.replaced,
+# .consumed) overwritten or gone. So the whole decision is made in memory, every check
+# runs against it, and the one place that writes is below the last refusal ("EVERY CHECK
+# HAS PASSED"). A refusal leaves every file as it found it.
+EXISTING=""
+[ -s "$SESSION_FILE" ] && EXISTING="$(head -n1 "$SESSION_FILE" | tr -d '[:space:]')"
+CHAIN_FROM=""
 if [ "$RESUME" = "1" ] && [ "$NO_PIN" -eq 0 ] && [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
-  EXISTING=""
-  [ -s "$SESSION_FILE" ] && EXISTING="$(head -n1 "$SESSION_FILE" | tr -d '[:space:]')"
+  PIN_SID="$CLAUDE_CODE_SESSION_ID"
   if [ -n "$EXISTING" ] && [ "$EXISTING" != "$CLAUDE_CODE_SESSION_ID" ] && [ "$FORCE_PIN" -eq 0 ]; then
     # THE LIVE SESSION IS CANON. A recorded id is a claim about the past and can be
     # stale; the session you are standing in is a fact. Resuming a dead conversation
@@ -287,22 +293,12 @@ if [ "$RESUME" = "1" ] && [ "$NO_PIN" -eq 0 ] && [ -n "${CLAUDE_CODE_SESSION_ID:
     # beside the file and announced loudly rather than silently dropped, so a
     # cross-wire is recoverable in one command instead of gone.
     PIN_REPLACED="$EXISTING"
-    printf '%s\n' "$EXISTING" > "$SESSION_FILE.replaced" 2>/dev/null || true
-    PIN_SID="$CLAUDE_CODE_SESSION_ID"
-    mkdir -p "$(dirname "$SESSION_FILE")"
-    printf '%s\n' "$PIN_SID" > "$SESSION_FILE"
-    rm -f "$SESSION_FILE.consumed" 2>/dev/null || true
-  else
-    PIN_SID="$CLAUDE_CODE_SESSION_ID"
-    mkdir -p "$(dirname "$SESSION_FILE")"
-    printf '%s\n' "$PIN_SID" > "$SESSION_FILE"
-    rm -f "$SESSION_FILE.consumed" 2>/dev/null || true
   fi
 fi
 # whatever the body will actually resume, resolved here so the summary cannot lie
 RESUME_TARGET=""
-if [ "$RESUME" = "1" ] && [ -s "$SESSION_FILE" ]; then
-  RESUME_TARGET="$(head -n1 "$SESSION_FILE" | tr -d '[:space:]')"
+if [ "$RESUME" = "1" ]; then
+  RESUME_TARGET="${PIN_SID:-$EXISTING}"
 fi
 
 # --- WATERBEAR NEVER MOVES YOUR AGENT ---
@@ -402,10 +398,8 @@ waterbear: the recorded conversation has CONTINUED. a compact rolled it forward:
   following the chain. the tip is where the human actually is; the recorded id is a
   conversation they already left. the body will resume the tip.
 CHAIN_EOF
-    printf '%s\n' "$RESUME_TARGET" > "$SESSION_FILE.superseded" 2>/dev/null || true
-    printf '%s\n' "$TIP" > "$SESSION_FILE"
+    CHAIN_FROM="$RESUME_TARGET"
     RESUME_TARGET="$TIP"
-    CHAINED=1
   fi
 fi
 
@@ -466,42 +460,56 @@ fi
 #
 # The session is the caller's own in exactly two provable cases: this command runs inside
 # it, or this command runs in a window of the very conversation it is running. Anything
-# else is a refusal, made HERE, before the guard, the plist or launchd are touched, and
-# the id file is put back to what it held when this run started.
-if [ -n "$RESUME_TARGET" ] && tmux has-session -t "$NAME" 2>/dev/null; then
-  body_pane="$(tmux display -p -t "$NAME" '#{pane_pid}' 2>/dev/null || true)"
-  body_id="$(ps -o command= -p "$body_pane" 2>/dev/null | grep -oE -- '--resume [a-f0-9-]+' | awk '{print $2}' || true)"
-  my_session=""
-  [ -n "${TMUX_PANE:-}" ] && my_session="$(tmux display -p '#{session_name}' 2>/dev/null || true)"
+# else is a refusal, made HERE, before the id file, the guard, the plist or launchd are
+# touched.
+#
+# What was judged is written down (the tmux session id, the pane's process, the
+# conversation it runs) because the kill comes later, after the wiring, and for the
+# caller's own session later still. The body is looked at again at that moment
+# (same_body): a session of the same NAME is not the same body if its client was replaced
+# in between, and a kill decided about one process must not land on another. The kill
+# itself goes to the session id, which tmux matches exactly; a name is matched by prefix.
+resume_id_of() { ps -o command= -p "$1" 2>/dev/null | grep -oE -- '--resume [a-f0-9-]+' | awk '{print $2}' || true; }
+same_body() {
+  [ -n "$TK_SID" ] || return 1
+  [ "$(tmux display -p -t "$TK_SID:" '#{session_name} #{pane_pid}' 2>/dev/null || true)" = "$NAME $TK_PANE" ] || return 1
+  [ "$(resume_id_of "$TK_PANE")" = "$TK_ID" ]
+}
+TAKEOVER=""; TK_SID=""; TK_PANE=""; TK_ID=""
+if [ -n "$RESUME_TARGET" ] && tmux has-session -t "=$NAME" 2>/dev/null; then
+  TK_SID="$(tmux display -p -t "=$NAME:" '#{session_id}' 2>/dev/null || true)"
+  TK_PANE="$(tmux display -p -t "=$NAME:" '#{pane_pid}' 2>/dev/null || true)"
+  TK_ID="$(resume_id_of "$TK_PANE")"
+  my_sid=""
+  [ -n "${TMUX_PANE:-}" ] && my_sid="$(tmux display -p -t "$TMUX_PANE" '#{session_id}' 2>/dev/null || true)"
   why=""
-  if [ "$body_id" != "$RESUME_TARGET" ]; then
-    why="it is running ${body_id:-a conversation it was not resumed onto}, and this install would restart it onto ${RESUME_TARGET}."
+  if [ "$TK_ID" != "$RESUME_TARGET" ]; then
+    why="it is running ${TK_ID:-a conversation it was not resumed onto}, and this install would restart it onto ${RESUME_TARGET}."
   elif [ "${CLAUDE_CODE_ENTRYPOINT:-cli}" != "cli" ]; then
     why="this command runs in a ${CLAUDE_CODE_ENTRYPOINT} window, and this install would restart the body to reload its memory."
   fi
-  if [ -n "$why" ] && [ "$my_session" != "$NAME" ] && { [ -z "$body_id" ] || [ "$body_id" != "${CLAUDE_CODE_SESSION_ID:-}" ]; }; then
-    if [ "$SF_HAD" -eq 1 ]; then
-      [ "$(cat "$SESSION_FILE" 2>/dev/null || true)" = "$SF_BEFORE" ] || printf '%s\n' "$SF_BEFORE" > "$SESSION_FILE"
+  if [ -n "$why" ]; then
+    if [ -n "$TK_SID" ] && [ "$my_sid" = "$TK_SID" ]; then
+      TAKEOVER=self
+    elif [ -n "$TK_SID" ] && [ -n "$TK_ID" ] && [ "$TK_ID" = "${CLAUDE_CODE_SESSION_ID:-}" ]; then
+      TAKEOVER=now
     else
-      rm -f "$SESSION_FILE"
-    fi
-    [ -z "$PIN_REPLACED" ] || rm -f "$SESSION_FILE.replaced"
-    [ "$CHAINED" -eq 0 ] || rm -f "$SESSION_FILE.superseded"
-    cat >&2 <<NOTYOURS_EOF
+      cat >&2 <<NOTYOURS_EOF
 waterbear: REFUSING. "${NAME}" is a live body, and it is not the one this command runs in.
 
   ${why}
   either way that means killing its session, and the installer only does that to the
   session it is run from, or to the body of the very conversation it is run from. this
-  is neither, so the body stays up and nothing was changed: no plist, no guard, and the
-  id file (${SESSION_FILE}) holds what it held before.
+  is neither, so the body stays up and nothing was written: no id file, no plist, no guard.
 
   meant another body?           check CLAUDE_RC_NAME.
-  it IS yours, repair it?       run this from inside it:  tmux attach -t ${NAME}
+  it IS yours, repair it?       run this from inside it: tell the body itself to (its
+                                remote-control entry), or  tmux attach -t ${NAME}
   replace what it is running?   take it down first, deliberately:  waterbear-uninstall ${NAME}
   only restart it?              waterbear-restart ${NAME}
 NOTYOURS_EOF
-    exit 1
+      exit 1
+    fi
   fi
 fi
 
@@ -520,6 +528,18 @@ mkdir -p "$BIN_DIR" "$HOME/Library/LaunchAgents"
 #     lands without it) and by rename, for the reason given below. ---
 PANE_SRC="$(cd "$(dirname "$0")" && pwd)/waterbear-pane"
 [ -f "$PANE_SRC" ] || { echo "waterbear: $PANE_SRC is missing. waterbear-install needs waterbear-pane beside it (same scripts folder)." >&2; exit 1; }
+# --- EVERY CHECK HAS PASSED: the id file is written here and nowhere above (#51) ---
+if [ -n "$PIN_SID" ]; then
+  mkdir -p "$(dirname "$SESSION_FILE")"
+  [ -z "$PIN_REPLACED" ] || printf '%s\n' "$PIN_REPLACED" > "$SESSION_FILE.replaced" 2>/dev/null || true
+  printf '%s\n' "$PIN_SID" > "$SESSION_FILE"
+  rm -f "$SESSION_FILE.consumed" 2>/dev/null || true
+fi
+if [ -n "$CHAIN_FROM" ]; then
+  printf '%s\n' "$CHAIN_FROM" > "$SESSION_FILE.superseded" 2>/dev/null || true
+  printf '%s\n' "$RESUME_TARGET" > "$SESSION_FILE"
+fi
+
 cp "$PANE_SRC" "$BIN_DIR/waterbear-pane.new"
 chmod +x "$BIN_DIR/waterbear-pane.new"
 mv -f "$BIN_DIR/waterbear-pane.new" "$BIN_DIR/waterbear-pane"
@@ -980,31 +1000,46 @@ PLIST_EOF
 # deferred and forked, so the command finishes cleanly before its own floor is
 # removed. Same conversation already? Nothing happens, which makes re-running
 # waterbear always safe: correct installs are no-ops, wrong ones self-heal.
+#
+# WHOSE body it is was settled above, before anything was written (TAKEOVER). Here it is
+# only carried out: not at all under --defer (which promises to start and restart nothing
+# now), and otherwise only after same_body confirms the session judged is the session
+# about to be killed.
 SELF_TAKEOVER=0
-if [ -n "$RESUME_TARGET" ] && tmux has-session -t "$NAME" 2>/dev/null; then
-  body_pane="$(tmux display -p -t "$NAME" '#{pane_pid}' 2>/dev/null || true)"
-  body_id="$(ps -o command= -p "$body_pane" 2>/dev/null | grep -oE -- '--resume [a-f0-9-]+' | awk '{print $2}' || true)"
-  if [ "$body_id" != "$RESUME_TARGET" ]; then
-    my_session=""
-    [ -n "${TMUX_PANE:-}" ] && my_session="$(tmux display -p '#{session_name}' 2>/dev/null || true)"
-    echo "waterbear: the running \"$NAME\" body is on ${body_id:-no conversation}, not the target. replacing it."
-    if [ "$my_session" = "$NAME" ]; then
-      SELF_TAKEOVER=1
+case " $* " in *" --defer "*) DEFER=1 ;; *) DEFER=0 ;; esac
+if [ -n "$TAKEOVER" ]; then
+  if [ "$DEFER" -eq 1 ]; then
+    echo "waterbear: --defer: the running \"$NAME\" body is left as it is (on ${TK_ID:-no conversation}). it moves to the target at its next restart: waterbear-restart $NAME"
+  else
+    if [ "$TK_ID" != "$RESUME_TARGET" ]; then
+      echo "waterbear: the running \"$NAME\" body is on ${TK_ID:-no conversation}, not the target. replacing it."
     else
-      tmux kill-session -t "$NAME" 2>/dev/null || true
+      # Same conversation, but THIS command is running in a desktop surface of it, which
+      # means the human has been typing here, and the body's in-memory context stops at
+      # its last respawn. The id being right says nothing about the memory being current:
+      # a body only reads the transcript when it resumes. So restart it, deliberately,
+      # every time this path runs. The transcript is complete (this surface has been
+      # writing it), the guard respawns onto the whole file, and the body comes back
+      # knowing everything up to the human's latest message. Adopting here, which is
+      # what this used to do, verified as "healthy" a body that was weeks behind.
+      echo "waterbear: the body is on the right conversation but its memory predates this window."
+      echo "waterbear: restarting it so it reloads everything, including what you typed today."
     fi
-  elif [ "${CLAUDE_CODE_ENTRYPOINT:-cli}" != "cli" ]; then
-    # Same conversation, but THIS command is running in a desktop surface of it, which
-    # means the human has been typing here, and the body's in-memory context stops at
-    # its last respawn. The id being right says nothing about the memory being current:
-    # a body only reads the transcript when it resumes. So restart it, deliberately,
-    # every time this path runs. The transcript is complete (this surface has been
-    # writing it), the guard respawns onto the whole file, and the body comes back
-    # knowing everything up to the human's latest message. Adopting here, which is
-    # what this used to do, verified as "healthy" a body that was weeks behind.
-    echo "waterbear: the body is on the right conversation but its memory predates this window."
-    echo "waterbear: restarting it so it reloads everything, including what you typed today."
-    tmux kill-session -t "$NAME" 2>/dev/null || true
+    if [ "$TAKEOVER" = self ]; then
+      SELF_TAKEOVER=1
+    elif same_body; then
+      tmux kill-session -t "$TK_SID" 2>/dev/null || true
+    else
+      cat >&2 <<CHANGED_EOF
+waterbear: the "${NAME}" body CHANGED while this ran, so it was NOT restarted.
+
+  when this run looked, its pane held the client on ${TK_ID:-no conversation}. it does not
+  now, so the session up under that name is not the one this run was allowed to kill.
+  the wiring and the id file are already written (the checks passed at the time); the
+  running session was left alone. look at it (waterbear-doctor ${NAME}), then run this again.
+CHANGED_EOF
+      exit 1
+    fi
   fi
 fi
 
@@ -1171,6 +1206,7 @@ if [ "$SELF_TAKEOVER" -eq 1 ]; then
   this window will end and the body will come back resuming the tip. nothing is lost,
   the conversation is on disk and the pointer already names it.
 SELFTK_EOF
-  ( sleep 4; tmux kill-session -t "$NAME" 2>/dev/null ) >/dev/null 2>&1 &
+  # looked at again when the time comes, and killed by its session id: see same_body
+  ( sleep 4; same_body && tmux kill-session -t "$TK_SID" 2>/dev/null ) >/dev/null 2>&1 &
   disown 2>/dev/null || true
 fi

@@ -297,7 +297,7 @@ exec /bin/bash "$@"
     // TMUX_PANE names a pane tmux cannot find, so nothing can say which session this is
     const r = spawnSync("/bin/bash", [sealed, hook], { env: { ...env, TMUX_PANE: "%99999", CLAUDE_RC_NAME: "madeup", CLAUDE_CODE_SESSION_ID: IDX }, input: "", encoding: "utf8" });
     check("hook: a pane whose session tmux cannot name is not verified, and nothing is recorded for the name it carries",
-      r.status === 0 && !fs.existsSync(idFile("madeup")), { status: r.status, wrote: read(idFile("madeup")), declined: read(idFile("madeup") + ".declined"), err: r.stderr });
+      r.status === 0 && !fs.readdirSync(home + "/.claude").some((n) => n.includes("madeup")) && /nothing recorded/.test(r.stderr), { status: r.status, wrote: read(idFile("madeup")), declined: read(idFile("madeup") + ".declined"), err: r.stderr });
   }
 
   // ---------------- the installer: whose values are these ----------------
