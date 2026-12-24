@@ -217,7 +217,10 @@ offset said so. "Sent a proof ring" is not a proof; the offset moving is.
 
 Rolling several bodies is the operator's loop, on purpose: restart one as the canary, watch it
 resume end to end, then the rest, and the body you are working from last (`--self`, and your
-current turn does not survive the kill).
+current turn does not survive the kill). `--self` skips the in-flight check for that one body,
+since the turn in flight is the one running the command; its composer is still checked. Which
+body is yours is read from `TMUX_PANE`, and the session must be one window with one pane: with
+`TMUX_PANE` missing, or a second pane or window in the session, it refuses and kills nothing.
 
 ## Taking a body down
 
