@@ -48,7 +48,8 @@ usage: waterbear-restart <name> [--rc] [--why "…"] [--self] [--dry-run]
              registration the transcript holds, so this is the one order that keeps the title.
   --list     the drift report: every body, running client version vs installed binary.
   --self     allow restarting the body you are running inside (this shell dies mid-command;
-             the guard resumes the conversation, your current turn does not survive).
+             the guard resumes the conversation, your current turn does not survive). the
+             in-flight check is skipped for that body only: the turn in flight is yours.
   --why "…"  the reason, left for the body. every restart writes one line to
              ~/.claude/rc-restart-<name> (who, when, why) and the guard prefixes it to the wake,
              so the resumed body knows it was restarted on purpose instead of hunting a crash.
@@ -152,9 +153,11 @@ if [ "$LIST" -eq 1 ]; then
 fi
 
 # refuse self unless deliberate: killing your own client ends this shell and the turn it is in.
-if [ -n "${TMUX:-}" ] && [ "$FORCE_SELF" -ne 1 ]; then
+IS_SELF=0
+if [ -n "${TMUX:-}" ]; then
   MY_SESSION="$(tmux display -p '#{session_name}' 2>/dev/null || echo '')"
-  if [ "$MY_SESSION" = "$NAME" ]; then
+  [ "$MY_SESSION" = "$NAME" ] && IS_SELF=1
+  if [ "$IS_SELF" -eq 1 ] && [ "$FORCE_SELF" -ne 1 ]; then
     echo "refusing: '$NAME' is the session you are running inside. pass --self if you mean it." >&2
     exit 2
   fi
@@ -194,7 +197,11 @@ bounce() { # kill the client, wait for a NEW pid on the INSTALLED version. retur
 
 # idle gate. a busy composer holds unsent text the kill would eat; an in-flight turn is work
 # the kill would lose. both are the operator's call, so refuse rather than --force.
-if turn_in_flight "$NAME"; then
+# the one exception (#48): --self on the body this command runs inside. the turn in flight
+# there is the caller's own, the one that ran this, and --self already says it does not
+# survive. only the turn check is skipped, and only for that body: its composer is still
+# checked, and --self aimed at any other body skips nothing.
+if { [ "$IS_SELF" -ne 1 ] || [ "$FORCE_SELF" -ne 1 ]; } && turn_in_flight "$NAME"; then
   echo "waterbear-restart: '$NAME' has a turn in flight (esc to interrupt on screen). retry when it settles." >&2; exit 3
 fi
 if ! composer_idle "$NAME"; then
