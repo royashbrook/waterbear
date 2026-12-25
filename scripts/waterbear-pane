@@ -304,7 +304,17 @@ TEXT="$(printf '%s' "$*" | LC_ALL=C tr '\t\n\r' '   ' | LC_ALL=C tr -d '\000-\03
 # lock: its own owner file must be the only one. Each writer makes its file before it
 # looks, so two cannot both see themselves alone. One that sees company takes its file
 # back out and waits a random part of a second, so the two do not meet again in step.
+#
+# ONLY "NO SUCH PROCESS" MEANS DEAD. kill -0 also fails when the owner is alive and we may
+# not signal it: another user, or a writer outside our sandbox. Reading that as dead let two
+# live writers type at once.
 LOCK=""
+owner_gone() {
+  local e
+  e="$(LC_ALL=C; kill -0 "$1" 2>&1)" && return 1
+  case "$e" in *"No such process"*) return 0 ;; esac
+  return 1
+}
 lock_alone() {
   local f n=0
   for f in "$1"/owner.*; do n=$(( n + 1 )); done
@@ -325,7 +335,7 @@ lock_take() {
     pid="${o#owner.}"
     if [ -n "$o" ]; then
       case "$pid" in ''|*[!0-9]*) pid=0 ;; esac
-      if [ "$pid" -eq 0 ] || ! kill -0 "$pid" 2>/dev/null; then
+      if [ "$pid" -eq 0 ] || owner_gone "$pid"; then
         if mv "$lock/$o" "$lock/owner.$$" 2>/dev/null; then
           if lock_alone "$lock"; then LOCK="$lock"; return 0; fi
           rm -f "$lock/owner.$$" 2>/dev/null
