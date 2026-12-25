@@ -16,7 +16,7 @@
 #      look and keystroke names that pane. a session name alone means "whatever window
 #      is active right now", and the active window can change between two calls.
 #   3. look: the composer must be on screen and every line inside it blank. otherwise
-#      nothing is typed.
+#      nothing is typed. a small window nobody is attached to is grown first, so the text fits.
 #   4. the text is stripped to one line with no control bytes before it is typed.
 #   5. look again after typing: Enter is pressed only if the composer holds exactly our
 #      text, interior spaces included. anything else means someone typed in between.
@@ -63,6 +63,7 @@ usage: waterbear-pane [--force] [--twice] <target> <text>
   <target>  a tmux session name or pane id
   --state   look only: print the composer's content, exit 0 empty / 1 holds text / 2 no composer
   --force   type even when the composer holds other text, and submit without the second look
+            (never when part of that text is scrolled off screen)
   --twice   after Enter, if the composer still holds exactly our text (a slash command's
             picker ate the Enter), press Enter once more, then look again: 0 only if
             the text is gone, 4 if it is still there
@@ -174,9 +175,12 @@ nbsp="$(printf '\302\240')"; esc="$(printf '\033')"
 #     the default colour, or in any colour that is not a gray, are a draft.
 # A "│" is content: the composer has no side borders. A box drawn with corners is not it.
 # A box with more than one row is never empty: the second row is a newline someone typed.
+# A box taller than the client will show SCROLLS (fullscreen, 7 rows in a window 24 high): the
+# rule over or under it says "↑ 1 more" and the row with the prompt mark may be gone. it holds
+# text, and SCROLLED=1 says that part of it is not on screen.
 read_box() {
   local rc
-  BOX=''
+  BOX=''; SCROLLED=0
   bounded_out "$TMUX_SECS" tmux capture-pane -pe -t "$TARGET"
   case $? in 0) ;; 124) return 124 ;; *) return 5 ;; esac
   BOX=$(printf '%s\n' "$BOUNDED_OUT" | awk -v nb="$nbsp" -v esc="$esc" '
@@ -220,14 +224,15 @@ read_box() {
     { gsub(nb, " ") }
     # a rule line is an edge of the box in whatever colour it is drawn: test it bare
     { p = $0; gsub(esc "\\[[0-9;]*[A-Za-z]", "", p); t = clean($0) }
-    p ~ /^[[:space:]]*───/ { top = bot; bot = NR; next }
+    p ~ /^[[:space:]]*───/ { top = bot; bot = NR; cut = more; more = (p ~ /(↑|↓) [0-9]+ more/); next }
     { sub(/[[:space:]]+$/, "", t); c[NR] = t }
     END {
       if (!top || bot - top < 2) exit 2
       l = c[top + 1]
-      if (l !~ /^[[:space:]]*(>|❯)([[:space:]]|$)/) exit 2
       # a list row ("❯ 1. Bash") shares the composer mark: that box is a menu
       if (l ~ /^[[:space:]]*(>|❯)[[:space:]]+[0-9]+\./) exit 2
+      if (cut || more) { for (i = top + 1; i < bot; i++) print c[i]; printf "."; exit 3 }
+      if (l !~ /^[[:space:]]*(>|❯)([[:space:]]|$)/) exit 2
       sub(/^[[:space:]]*(>|❯)[[:space:]]*/, "", l)
       c[top + 1] = l
       busy = (bot - top > 2)
@@ -237,6 +242,7 @@ read_box() {
     }')
   rc=$?
   BOX="${BOX%.}"; BOX="${BOX%$'\n'}"
+  [ "$rc" -eq 3 ] && { SCROLLED=1; rc=1; }
   return $rc
 }
 
@@ -257,6 +263,7 @@ read_box() {
 # matches.
 box_is_ours() {
   local strict="${1:-}" rest line first=1
+  [ "$SCROLLED" -eq 0 ] || return 1   # rows we cannot see may be somebody else's
   rest="$(printf '%s' "$TEXT" | sed "s/$nbsp/ /g")"
   rest="${rest#"${rest%%[! ]*}"}"
   if [ -n "$strict" ]; then case "$BOX" in *$'\n'*) return 1 ;; esac; fi
@@ -358,11 +365,36 @@ TARGET="$PANE_ID"
 
 lock_take "$SESSION" || { say "another writer holds $LOCK_DIR/$SESSION.lock; nothing typed"; exit 3; }
 
+# ROOM FOR THE TEXT. tmux gives a session nobody is attached to 80x24, and leaves it at the
+# size of the last terminal that was. a long text scrolls in a box that small and is then
+# never submitted (step 5). so an EMPTY box in a window nobody is looking at is grown to
+# 200x50 first, and looked at again. a window somebody is attached to, one sized by hand,
+# or one with a window-size of its own is left as it is. resize-window sets that option on the
+# window, so it is cleared after: the next person to attach gets a window that fits theirs.
+make_room() {
+  local w h attached mode
+  bounded_out "$TMUX_SECS" tmux display-message -p -t "$TARGET" '#{window_width} #{window_height} #{session_attached} #{window-size}' || return 0
+  read -r w h attached mode <<EOF
+$BOUNDED_OUT
+EOF
+  [ "$attached" = 0 ] && [ "$mode" != manual ] || return 0
+  bounded_out "$TMUX_SECS" tmux show-options -w -v -t "$TARGET" window-size && [ -z "$BOUNDED_OUT" ] || return 0
+  [ "$w" -lt 200 ] || [ "$h" -lt 50 ] || return 0
+  [ "$w" -ge 200 ] || w=200
+  [ "$h" -ge 50 ] || h=50
+  tm resize-window -t "$TARGET" -x "$w" -y "$h" || return 0
+  tm set-option -w -u -t "$TARGET" window-size
+  sleep "$PAUSE"
+}
+
 rc=0; read_box || rc=$?
+if [ "$rc" -eq 0 ]; then make_room; read_box || rc=$?; fi
 type_it=1
 case "$rc" in
   0) ;;
-  1) if box_is_ours strict; then
+  1) if [ "$SCROLLED" -eq 1 ]; then
+       say "the composer holds text and part of it is off screen; nothing typed"; exit 1   # --force too
+     elif box_is_ours strict; then
        type_it=0   # ours, typed by an attempt that never got to Enter: do not type it twice
      elif [ "$FORCE" -ne 1 ]; then
        say "the composer holds text; nothing typed"; exit 1
@@ -391,6 +423,7 @@ tm send-keys -t "$TARGET" Enter || { rc=$?; say "typed, but the Enter send faile
 if [ "$TWICE" -eq 1 ]; then
   sleep 1
   read_box
+  [ "$SCROLLED" -eq 0 ] || { say "part of the text is off screen after Enter; not submitted"; exit 4; }
   if box_is_ours; then
     tm send-keys -t "$TARGET" Enter || { rc=$?; say "the first Enter did not submit and the second Enter send failed; not submitted"; exit "$rc"; }
     # 0 only if that one took: look until our text is gone
@@ -398,7 +431,7 @@ if [ "$TWICE" -eq 1 ]; then
     while :; do
       sleep 0.2
       read_box
-      box_is_ours || break
+      box_is_ours || [ "$SCROLLED" -eq 1 ] || break
       [ "$i" -ge $(( SETTLE * 5 )) ] && { say "Enter pressed twice and the text is still in the composer; not submitted"; exit 4; }
       i=$(( i + 1 ))
     done

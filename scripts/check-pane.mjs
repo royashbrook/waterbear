@@ -29,7 +29,7 @@ const nb = "\u00a0", esc = "\x1b";
 // ---- the fake client: `node check-pane.mjs --client <file>` inside the private pane ----
 if (process.argv[2] === "--client") {
   const outFile = process.argv[3];
-  let draft = "", gray = false, mid = false, menu = false, count = 0;
+  let draft = "", gray = false, mid = false, menu = false, full = false, boxed = false, count = 0;
   const draw = () => {
     const cols = process.stdout.columns || 80;
     // the rule is drawn in the same gray as a suggestion, as a real theme may
@@ -41,11 +41,17 @@ if (process.argv[2] === "--client") {
       for (const [j, chunk] of chunks.entries()) rows.push((i === 0 && j === 0 ? mark : "  ") + chunk);
     }
     if (draft === "" && gray) rows[0] = mark + esc + "[38;5;240msuggestion" + esc + "[0m";
+    // fullscreen: the box shows 7 rows, the rest scroll off the top and the rule counts them
+    const hidden = full ? Math.max(0, rows.length - 7) : 0;
+    const top = hidden ? esc + "[38;5;240m" + ("─── ↑ " + hidden + " more ").padEnd(cols, "─") + esc + "[39m" : rule;
+    const list = [rule, "❯ 1. Yes", "  2. No", ("─── ↓ 1 more ").padEnd(cols, "─")];   // a menu drawn in a box that scrolls
     const screen = menu
       ? ["Do you want to proceed?", "❯ 1. Yes", "  2. No", "", "Enter to confirm"]
-      : ["submitted " + count, "", rule, ...rows, rule, "  ? for shortcuts"];
+      : boxed ? list
+      : ["submitted " + count, "", top, ...rows.slice(hidden), rule, "  ? for shortcuts"];
     process.stdout.write(esc + "[H" + screen.map((l) => l + esc + "[K").join("\r\n") + esc + "[J");
   };
+  process.stdout.on("resize", draw);                  // as the real one does
   process.stdin.setRawMode(true);
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (s) => {
@@ -60,6 +66,8 @@ if (process.argv[2] === "--client") {
       else if (c === 7) gray = !gray;                  // ctrl-g: show a gray suggestion when empty
       else if (c === 20) mid = !mid;                   // ctrl-t: the gray mid-turn prompt
       else if (c === 15) menu = !menu;                 // ctrl-o: a menu covers the composer
+      else if (c === 6) full = !full;                  // ctrl-f: fullscreen, a box that scrolls
+      else if (c === 16) boxed = !boxed;               // ctrl-p: that boxed menu
       else if (c >= 32) draft += ch;
     }
     draw();
@@ -105,6 +113,7 @@ async function main() {
     //   fail-enter                every Enter send fails without reaching the pane
     //   enter-plan                one line per Enter, used up in order: "eat" reports success
     //                             without sending (a picker took it), "fail" fails
+    //                             "scroll" too, and the box starts to scroll (its top row is hidden)
     //   switch-after-type         once the machine text is typed, every look at the pane is
     //                             followed by the session's active window changing to 1
     fs.writeFileSync(bin + "/tmux", `#!/bin/bash
@@ -122,6 +131,7 @@ if [ "$lit" = 0 ] && [ "$last" = Enter ]; then
     plan="$(head -n 1 "$T/enter-plan")"; tail -n +2 "$T/enter-plan" > "$T/enter-plan.next"; mv -f "$T/enter-plan.next" "$T/enter-plan"
     [ "$plan" = eat ] && exit 0
     [ "$plan" = fail ] && exit 1
+    [ "$plan" = scroll ] && { "$real" -S "$T/s" send-keys -t wbt:0 C-f; exit 0; }
   fi
 fi
 "$real" -S "$T/s" "$@"; rc=$?
@@ -158,6 +168,8 @@ exec /bin/sleep "$@"
     if (up.status !== 0) throw new Error("cannot start the private tmux server: " + up.stderr);
     real("new-window", "-d", "-t", "wbt:1", `'${process.execPath}' '${self}' --client '${out1}'`);
     real("new-session", "-d", "-s", "wbplain", "-x", "80", "-y", "24", "printf 'loading\\n'; sleep 600");
+    // sized by hand: the helper leaves such a window alone, so every check below sees 80x24
+    real("resize-window", "-t", "wbt:0", "-x", "80", "-y", "24");
 
     const screen = (win = 0) => real("capture-pane", "-p", "-t", "wbt:" + win).stdout;
     const box = (win = 0) => { // the lines between the two rules, as a person would read them
@@ -403,6 +415,81 @@ for a in "$@"; do last="$a"; done
         r.status === 0 && JSON.stringify(submitted()) === JSON.stringify([long]), { status: r.status, got: submitted() });
     }
 
+    // ---------------- a box that scrolls ----------------
+    await reset();
+    {
+      const tall = "[doorbell] " + "x".repeat(8 * 78 - 11);
+      key("C-f");
+      const first = runPane(["wbt", tall]);
+      const state = runPane(["--state", "wbt"]).status;
+      const again = runPane(["wbt", "the next ring"]);
+      const shown = screen();
+      key("C-u"); key("C-f");
+      check("scrolled: a text taller than the box is not submitted (4), and the box then reads as text (1), not as no composer",
+        first.status === 4 && state === 1 && again.status === 1 && shown.includes("↑ 1 more") && count(enters) === 0 && submitted().length === 0,
+        { first: first.status, state, again: again.status, enters: count(enters), got: submitted() });
+    }
+    await reset();
+    {
+      // a person gets one full row in before our text. it scrolls off, and what is left on
+      // screen is exactly our text.
+      const seven = "[doorbell] " + "y".repeat(7 * 78 - 11);
+      key("C-f");
+      fs.writeFileSync(T + "/before-type", "t".repeat(78));
+      const r = runPane(["wbt", seven]);
+      const shown = screen();
+      key("C-u"); key("C-f");
+      check("scrolled: a row above the visible ones is not ours to send, even when the visible rows are exactly our text; exit 4, no Enter",
+        r.status === 4 && shown.includes("↑ 1 more") && !shown.includes("ttt") && count(enters) === 0 && submitted().length === 0,
+        { status: r.status, enters: count(enters), got: submitted() });
+    }
+
+    await reset();
+    {
+      const typed = () => fs.existsSync(calls) && fs.readFileSync(calls, "utf8").includes(" -l ");
+      key("C-p"); await waitFor(() => screen().includes("↓ 1 more"));
+      const menu = [runPane(["--state", "wbt"]).status, runPane(["wbt", "no"]).status, runPane(["--force", "wbt", "no"]).status];
+      const menuKeys = typed() || count(enters) > 0;
+      key("C-p"); key("C-f"); human("z".repeat(8 * 78)); await waitFor(() => screen().includes("↑ 1 more"));
+      const draft = runPane(["--force", "wbt", "no"]).status;
+      const draftKeys = typed() || count(enters) > 0;
+      key("C-u"); key("C-f");
+      check("scrolled: a menu in a box that scrolls is a menu (2), and --force types into neither it nor a draft that is partly off screen",
+        JSON.stringify(menu) === "[2,2,2]" && !menuKeys && draft === 1 && !draftKeys && submitted().length === 0, { menu, menuKeys, draft, draftKeys, got: submitted() });
+    }
+
+    // ---------------- a window nobody is attached to is made big enough ----------------
+    await reset();
+    {
+      const tall = "[doorbell] " + "x".repeat(8 * 78 - 11);
+      const size = () => real("display-message", "-p", "-t", "wbt:0", "#{window_width}x#{window_height} #{session_attached}").stdout.trim();
+      real("set-option", "-w", "-u", "-t", "wbt:0", "window-size");
+      key("C-f");
+      // a person attaches with a small terminal: their window is not resized under them
+      real("new-session", "-d", "-s", "person", "-x", "80", "-y", "24", "env -u TMUX -u TMUX_PANE '" + realTmux + "' -S '" + sock + "' attach -t wbt");
+      await waitFor(() => size().endsWith(" 1"));
+      const before = size(), held = runPane(["wbt", tall]).status, during = size();
+      key("C-u"); real("kill-session", "-t", "person");
+      await waitFor(() => size().endsWith(" 0"));
+      const left = size(), sent = runPane(["wbt", tall]).status, after = size();
+      const option = real("show-options", "-w", "-t", "wbt:0", "window-size").stdout.trim();
+      key("C-f"); real("resize-window", "-t", "wbt:0", "-x", "80", "-y", "24");
+      check("size: an attached window is left alone; once they detach it is grown before typing, the tall ring is sent, and no size option is left behind",
+        before === during && held === 4 && left.startsWith("80x") && sent === 0 && after === "200x50 0" && option === "" && JSON.stringify(submitted()) === JSON.stringify([tall]),
+        { before, held, during, left, sent, after, option, got: submitted().length });
+    }
+
+    await reset();
+    {
+      real("set-option", "-w", "-t", "wbt:0", "window-size", "smallest");
+      const r = runPane(["wbt", "short ring"]);
+      const size = real("display-message", "-p", "-t", "wbt:0", "#{window_width}x#{window_height}").stdout.trim();
+      const option = real("show-options", "-w", "-v", "-t", "wbt:0", "window-size").stdout.trim();
+      real("resize-window", "-t", "wbt:0", "-x", "80", "-y", "24");
+      check("size: a window with a window-size of its own keeps its size and its option",
+        r.status === 0 && size === "80x24" && option === "smallest", { status: r.status, size, option });
+    }
+
     // ---------------- the pane is pinned ----------------
     await reset();
     {
@@ -501,6 +588,19 @@ for a in "$@"; do last="$a"; done
       const r = runPane(["--twice", "wbt", "/help"]);
       check("twice: the second Enter submits; exit 0, two Enters, one line",
         r.status === 0 && count(enters) === 2 && JSON.stringify(submitted()) === JSON.stringify(["/help"]), { status: r.status, enters: count(enters), got: submitted() });
+    }
+
+    {
+      const tall = "x".repeat(8 * 78), got = [];
+      for (const plan of ["scroll\n", "eat\nscroll\n"]) {
+        await reset();
+        fs.writeFileSync(T + "/enter-plan", plan);
+        const r = runPane(["--twice", "wbt", tall]);
+        got.push([r.status, count(enters), screen().includes("↑ 1 more")]);
+        key("C-u"); key("C-f");
+      }
+      check("twice: the text is still there but partly off screen, after the first Enter or after the second; exit 4 both times, and no Enter into a box we cannot see",
+        JSON.stringify(got) === JSON.stringify([[4, 1, true], [4, 2, true]]), got);
     }
 
     // ---------------- a placeholder is proven by its styling ----------------
