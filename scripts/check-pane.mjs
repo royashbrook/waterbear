@@ -360,6 +360,17 @@ exec /bin/sleep "$@"
     }
     await reset();
     {
+      // pid 1 is alive on every host and belongs to root, so a plain user may not signal it.
+      // "not allowed" is an answer about us, not about the owner: a sandboxed writer gets it
+      // for every writer outside its sandbox.
+      fs.mkdirSync(locks + "/wbt.lock", { recursive: true });
+      fs.writeFileSync(locks + "/wbt.lock/owner.1", "");
+      const r = runPane(["wbt", "must not appear"], { WB_PANE_LOCK_WAIT: "1" });
+      check("lock: an owner we are not allowed to signal is alive; 3 (busy), nothing typed",
+        r.status === 3 && submitted().length === 0 && box() === "❯" && fs.existsSync(locks + "/wbt.lock/owner.1"), { status: r.status, got: submitted(), box: box() });
+    }
+    await reset();
+    {
       // mkdir(2) is atomic; the exit status of mkdir(1) is not everywhere. uutils mkdir 0.10
       // (Ubuntu 26.04) exits 0 when it loses the race, because the folder is there. this
       // stub answers that way every time, so a lock that trusts the answer lets everyone in.
