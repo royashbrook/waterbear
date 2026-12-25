@@ -706,25 +706,30 @@ if ! tmux has-session -t "$NAME" 2>/dev/null; then
   # the resumed body, and a body that cannot tell them apart spends its afternoon hunting a crash
   # that was an operator. the restart verb leaves one line in rc-restart-$NAME (who, when, why);
   # the guard hands it over on the way in, prefixed to the wake, and consumes it (one-shot) so it
-  # cannot be re-read as a new event on a later, real crash. a death with NO note beside it is a
-  # real crash. same lever as the failed-resume NOTE above: tell the body its own situation first.
+  # cannot be re-read as a new event on a later, real crash. a return with NO note beside it was
+  # not a restart by that verb, and the wake says that too. same lever as the failed-resume NOTE
+  # above: tell the body its own situation first.
   # CONSUMED UNCONDITIONALLY (the one-shot is what keeps a stranded note from labeling a later
   # real crash "deliberate"), and honored at ANY age with the age stated, never gated on it: a
   # restart during a network outage writes the note, then the launch gate above waits up to an
   # hour for connectivity, so a freshness window would drop exactly the note the operator is not
   # there to replace. a body can weigh "47m ago" for itself; a silently withheld note cannot.
   RESTART_NOTE="$HOME/.claude/rc-restart-$NAME"
+  note=""; age=""
   if [ -e "$RESTART_NOTE" ]; then
-    note=""; age=""
     if [ -s "$RESTART_NOTE" ]; then
       note="$(head -n1 "$RESTART_NOTE" | tr -d '\n')"
       note_at=$(stat -f %m "$RESTART_NOTE" 2>/dev/null || echo 0)
       age=$(( ( $(date +%s) - note_at ) / 60 ))
     fi
     rm -f "$RESTART_NOTE"
-    if [ -n "$note" ] && [ -n "$NUDGE" ]; then
-      NUDGE="NOTE: this session was restarted on purpose ${age}m ago ($note). not a crash, nothing to investigate. ${NUDGE}"
-    fi
+  fi
+  if [ -n "$note" ] && [ -n "$NUDGE" ]; then
+    NUDGE="NOTE: this session was restarted on purpose ${age}m ago ($note). not a crash, nothing to investigate. ${NUDGE}"
+  elif [ -n "$SID" ] && [ -n "$NUDGE" ]; then
+    # nobody said why, and a bare wake reads as if a person had typed it. it does not say "crash":
+    # a re-install, an unpark or a hand on launchctl comes through here too.
+    NUDGE="NOTE: this session came back and nobody left a restart note. usually a crash, a reboot or the network going down. ${NUDGE}"
   fi
   # launchd has no hands. if a prompt is set, type it into the session once its UI has settled
   # (drawn the input box), so a respawn comes up as itself, not a blank assistant. a positional

@@ -15,7 +15,8 @@
 // those vars, and that the installer's plist-inherit block covers each one too
 // (except NAME, which selects the plist and cannot inherit from it).
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -84,4 +85,27 @@ for (const [resume, options, expected] of [
   if (actual !== want) fail(`expected ${want}, got ${actual}`);
 }
 if (!vars.includes("CLAUDE_RC_NO_TITLE") || !install.includes('<key>CLAUDE_RC_NO_TITLE</key>')) fail("missing title switch");
+
+// What the guard types into a session that came back. Run its own lines, with a scratch HOME.
+const trail = guard[1].match(/^  RESTART_NOTE=[\s\S]*?(?=^  # launchd has no hands)/m);
+if (!trail) fail("cannot isolate the restart trail");
+const home = mkdtempSync(join(tmpdir(), "wb-trail-"));
+try {
+  mkdirSync(join(home, ".claude"));
+  const file = join(home, ".claude", "rc-restart-seat");
+  const cameBack = "NOTE: this session came back and nobody left a restart note. usually a crash, a reboot or the network going down. ";
+  for (const [what, note, sid, nudge, want] of [
+    ["resumed with no note", null, "abc", "wake", cameBack + "wake"],
+    ["resumed with an empty note", "", "abc", "wake", cameBack + "wake"],
+    ["restarted on purpose", "by me: update\n", "abc", "wake", "NOTE: this session was restarted on purpose 0m ago (by me: update). not a crash, nothing to investigate. wake"],
+    ["resumed with no wake set", null, "abc", "", ""],
+    ["a fresh start", null, "", "wake", "wake"],
+  ]) {
+    if (note !== null) writeFileSync(file, note);
+    const got = execFileSync("bash", ["-euc", trail[0] + '\nprintf "%s" "$NUDGE"'],
+      { env: { PATH: process.env.PATH, HOME: home, NAME: "seat", SID: sid, NUDGE: nudge }, encoding: "utf8" });
+    if (got !== want) fail(`${what}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`);
+    if (existsSync(file)) fail(`${what}: the restart note was not consumed`);
+  }
+} finally { rmSync(home, { recursive: true, force: true }); }
 console.log(`guard-injection ok: ${launches.length} launches inject all ${vars.length} identity vars, inherit covers ${vars.length - 1}`);
