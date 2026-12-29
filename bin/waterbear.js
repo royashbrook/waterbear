@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The npm face of waterbear. One thin dispatcher, zero dependencies.
 //
-// The real tools are bash scripts in scripts/, and they stay bash: launchd and
+// The process tools are bash scripts in scripts/, and they stay bash: launchd and
 // tmux are shell problems, and the scripts must keep working for people who
 // cloned the repo and never touched npm. This shim exists so `npx
 // @royashbrook/waterbear <cmd>` works as an install line, and it does nothing
@@ -33,6 +33,7 @@ usage:
   waterbear start       start a body that was wired but deferred (after you close the caller).
   waterbear uninstall   take a body down. preserves the resume pointer unless --forget.
   waterbear doctor      check every body's resume pointer against what is actually on disk.
+  waterbear cache [DIR] [--json]   read pinned Claude cache usage, no refresh.
   waterbear selfcmd     let a session drive its own terminal (modal commands over remote control).
   waterbear skill       copy the skill into ~/.claude/skills/waterbear so agents can use it.
   waterbear docs        print where the full documentation lives.
@@ -44,6 +45,11 @@ repo + docs: https://github.com/royashbrook/waterbear`);
 if (!arg || arg === '-h' || arg === '--help') {
   usage();
   process.exit(arg ? 0 : 1);
+}
+
+if (arg === 'cache') {
+  require('../scripts/cache.cjs')(process.argv.slice(3));
+  return;
 }
 
 if (arg === 'docs') {

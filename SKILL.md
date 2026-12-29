@@ -1,6 +1,6 @@
 ---
 name: waterbear
-description: Use when you want a Claude Code (or terminal AI) session to survive crashes, patches, quits, and reboots and come back on its own, when an agent is told to "waterbear yourself" / "make yourself always-on / unkillable / permanent", or when you want a respawn to RESUME the same conversation instead of starting blank. Most often an agent runs it on ITSELF to persist the current conversation. macOS/launchd reference implementation, adaptable to other OSes.
+description: Use when you want a Claude Code (or terminal AI) session to survive crashes, patches, quits, and reboots and come back on its own, when an agent is told to "waterbear yourself" / "make yourself always-on / unkillable / permanent", or when you want a respawn to RESUME the same conversation instead of starting blank. Most often an agent runs it on ITSELF to persist the current conversation. macOS/launchd reference implementation, adaptable to other OSes. Also use for checking Claude prompt cache usage or setting up optional cache warming.
 metadata:
   version: 1.1.0
 ---
@@ -22,6 +22,43 @@ the exact prior conversation from disk so the agent returns as itself, mid-thoug
 - someone says "make this agent always-on / persistent / unkillable / permanent"
 
 Not for: a one-off task, or a session you WANT to end when you close the terminal.
+
+## Check the cache or opt into warming
+
+For a cache question, skip the installer. Run `waterbear cache [DIR] [--json]` on
+the machine with the pins. DIR defaults to `CLAUDE_CONFIG_DIR` or `~/.claude`.
+This reads local files only. It never sends a prompt or starts a timer.
+
+- `read` and `write` are the latest reported cache token counts. Zero is a count,
+  null means unavailable. `read_at` and `write_at` are the last positive events
+  visible in the last 256 KiB of the main transcript, in UTC. Local synthetic
+  messages do not count. If `reason` says `several transcripts`, the reader
+  does not pick a folder. A matching snapshot newer than all copies can still
+  supply counts and a deadline, but not the times of past reads and writes.
+- A recent turn does not prove a warm cache. Without a current deadline the state
+  is `unknown`. If an existing [status line](https://code.claude.com/docs/en/statusline#prompt-cache-fields)
+  saves snapshots, use `DIR/cache-status/<session_id>.json` with just `session_id`,
+  `prompt_cache` and `context_window.current_usage`. Keep the nested keys.
+  `expires_at` is epoch seconds. Do not replace someone's status line.
+
+For warming, first confirm the session has a one-hour cache and no other warmer.
+Each refresh uses quota even if nobody comes back. Get approval for the third-party
+plugin, marketplace registration and target project. From that project:
+
+```sh
+claude plugin marketplace add Delitefully/claude-keepwarm
+claude plugin install keepwarm@keepwarm --scope local
+```
+
+Set `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` in the target launch environment for
+the next safe start. [keepwarm](https://github.com/Delitefully/claude-keepwarm)
+owns the timer. Do not schedule another one. Defaults are 45 minutes idle, at
+least 20,000 context tokens and at most eight refreshes.
+
+In that session, `/keepwarm` shows the next refresh. After the original deadline,
+check the next real turn for substantial cache reads instead of a full rewrite.
+Use `/keepwarm pause` or `/keepwarm resume` for this session. To stop loading it
+in that project, run `claude plugin disable keepwarm@keepwarm --scope local`.
 
 ## Where this runs (read first, it's local to one machine)
 
@@ -132,9 +169,9 @@ named entry from now on, leave this one to sink. Archiving the retired chat is o
 offered only "if the extra entry bothers you": it removes a surface, never data. What keeps the
 agent converged is the human knowing which door is real, not the archive click.
 
-## The human's command outranks your beliefs: ALWAYS run the installer
+## For a persistence request, always run the installer
 
-When the human invokes waterbear ("waterbear yourself", again, a third time, any time), you RUN THE
+When the human requests persistence ("waterbear yourself", again, a third time, any time), you RUN THE
 INSTALLER. Every time. You do not decide it is unnecessary, you do not conclude from history that
 things are done, and you do not stop to ask the human what they are seeing before running it.
 

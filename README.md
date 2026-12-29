@@ -133,6 +133,18 @@ The body comes back resuming its conversation, remote control re-registers, and 
 in your session list. The conversation is a file on disk; the windows are views of it. Losing every
 view loses nothing.
 
+## check the prompt cache
+
+```sh
+waterbear cache
+waterbear cache ~/.claude --json
+```
+
+See cache reads and writes per pinned Claude session without waking it. A cache
+hit is history, not a promise. Without a reported expiry the state is `unknown`.
+The [skill](SKILL.md#check-the-cache-or-opt-into-warming) covers optional
+status snapshots and how to enable, verify and stop a third-party warmer.
+
 ## a waterbeared agent is a singleton
 
 One conversation, one body, ever. The installer refuses to wire a conversation that already has a
