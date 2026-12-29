@@ -19,8 +19,13 @@ function history(file, id, row) {
     for (const line of lines.reverse()) {
       const event = JSON.parse(line);
       if (event?.sessionId !== id || event.isSidechain) continue;
-      if (event.subtype === 'compact_boundary') break;
+      if (event.subtype === 'compact_boundary') {
+        if (latest) row.reason = 'after compaction';
+        break;
+      }
       if (event.type !== 'assistant') continue;
+      // Local placeholders report zero tokens, but no request was made.
+      if (event.message?.model === '<synthetic>' && !event.isApiErrorMessage) continue;
       const usage = event.message?.usage;
       if (!usage || event.isApiErrorMessage) break;
       const read = count(usage.cache_read_input_tokens);
@@ -42,22 +47,23 @@ function history(file, id, row) {
 
 function inspect(root, dirs, pin) {
   const row = { name: pin.slice(11), read: null, write: null, read_at: null, write_at: null,
-    expires_at: null, state: 'unknown' };
+    expires_at: null, state: 'unknown', reason: null };
   try {
     const id = fs.readFileSync(path.join(root, pin), 'utf8').trim();
     if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return row;
     const matches = dirs.map(dir => path.join(root, 'projects', dir.name, id + '.jsonl'))
       .filter(file => stat(file)?.isFile());
-    if (matches.length > 1) return row; // doctor reports conflicting transcripts
-    const file = matches[0];
-    if (file) history(file, id, row);
+    if (!matches.length) row.reason = 'no transcript';
+    else if (matches.length > 1) row.reason = 'several transcripts';
+    else history(matches[0], id, row);
 
     // The optional status line reports a deadline. Transcript age alone never does.
     const folder = path.join(root, 'cache-status');
     if (!stat(folder)?.isDirectory()) return row;
     const snapshot = path.join(folder, id + '.json');
     const stamp = stat(snapshot);
-    if (!stamp?.isFile() || (file && stamp.mtimeMs < (stat(file)?.mtimeMs ?? Infinity))) return row;
+    if (!stamp?.isFile()) return row;
+    if (matches.some(file => stamp.mtimeMs <= (stat(file)?.mtimeMs ?? Infinity))) return row;
     const data = JSON.parse(fs.readFileSync(snapshot, 'utf8'));
     if (data?.session_id !== id) return row;
     const usage = data.context_window?.current_usage;

@@ -19,7 +19,8 @@ try {
     fs.mkdirSync(path.join(root, dir), {recursive: true});
   }
   const cases = ['warm', 'expired', 'stale', 'wrong', 'missing', 'partial', 'compact',
-    'zero', 'tokens', 'duplicate', 'invalid', 'error', 'millis', 'absent'];
+    'zero', 'tokens', 'duplicate', 'invalid', 'error', 'millis', 'absent', 'synthetic',
+    'moved', 'older', 'equal'];
   for (const name of cases) {
     const id = randomUUID();
     put('rc-session-' + name, name === 'invalid' ? id + '\n' + id : id);
@@ -38,11 +39,24 @@ try {
       timestamp, message: {content: 'private example', usage: counts}, ...extra});
     const lines = [event(first, usage(42, 0)), event(next, usage(name === 'absent' ? undefined : 0, 58)),
       event(next, usage(999, 999), {isSidechain: true})];
+    if (name === 'synthetic') lines.push(event(next, usage(500000, 0)),
+      event(next, null, {isApiErrorMessage: false, message: {model: '<synthetic>',
+        content: 'No response requested.', usage: usage(0, 0)}}));
     if (name === 'compact') lines.push(JSON.stringify({sessionId: id, type: 'system', subtype: 'compact_boundary'}));
     if (name === 'error') lines.push(event(next, usage(0, 0), {isApiErrorMessage: true}));
     if (name === 'partial') lines.push('{');
     put('projects/demo/' + id + '.jsonl', lines.join('\n'));
-    if (name === 'duplicate') put('projects/other/' + id + '.jsonl', lines[0]);
+    if (['duplicate', 'moved', 'older', 'equal'].includes(name)) {
+      put('projects/other/' + id + '.jsonl', lines[0]);
+      if (name === 'duplicate') continue;
+      const file = 'cache-status/' + id + '.json';
+      put(file, JSON.stringify({session_id: id, prompt_cache: {warm: true, expires_at: now + 200},
+        context_window: {current_usage: usage(123, 4)}}));
+      fs.utimesSync(path.join(root, file), now, now);
+      fs.utimesSync(path.join(root, 'projects/demo', id + '.jsonl'), now, now - 2);
+      const other = now + {moved: -1, older: 1, equal: 0}[name];
+      fs.utimesSync(path.join(root, 'projects/other', id + '.jsonl'), now, other);
+    }
   }
   put('rc-session-warm.declined', 'ignored');
   const text = run('cache', root, '--json');
@@ -56,9 +70,23 @@ try {
   assert.equal(Object.keys(rows).length, cases.length);
   assert.equal(rows.warm.read, 8952);
   assert.equal(rows.warm.expires_at, now + 200);
+  assert.deepEqual([rows.synthetic.read, rows.duplicate.reason, rows.moved.read],
+    [500000, 'several transcripts', 123]);
+  assert.equal(rows.synthetic.read_at, next);
+  assert.equal(rows.missing.reason, 'no transcript');
+  assert.equal(rows.compact.reason, 'after compaction');
+  assert.match(run('cache', root), /several transcripts/);
+  for (const name of ['duplicate', 'moved', 'older', 'equal']) {
+    assert.equal(rows[name].reason, 'several transcripts');
+    assert.equal(rows[name].read_at, null);
+    assert.equal(rows[name].write_at, null);
+    if (name !== 'moved') assert.equal(rows[name].read, null);
+  }
+  assert.equal(rows.moved.expires_at, now + 200);
   for (const name of cases) {
     const row = rows[name];
-    assert.equal(row.state, ['warm', 'expired'].includes(name) ? name : 'unknown', name);
+    const expected = {warm: 'warm', moved: 'warm', expired: 'expired'};
+    assert.equal(row.state, expected[name] || 'unknown', name);
     if (row.state === 'unknown') assert.equal(row.expires_at, null, name);
   }
   for (const name of ['wrong', 'missing', 'compact', 'partial', 'duplicate', 'invalid', 'error', 'absent']) {

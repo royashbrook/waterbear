@@ -31,7 +31,10 @@ This reads local files only. It never sends a prompt or starts a timer.
 
 - `read` and `write` are the latest reported cache token counts. Zero is a count,
   null means unavailable. `read_at` and `write_at` are the last positive events
-  visible in the last 256 KiB of the main transcript, in UTC.
+  visible in the last 256 KiB of the main transcript, in UTC. Local synthetic
+  messages do not count. If `reason` says `several transcripts`, the reader
+  does not pick a folder. A matching snapshot newer than all copies can still
+  supply counts and a deadline, but not the times of past reads and writes.
 - A recent turn does not prove a warm cache. Without a current deadline the state
   is `unknown`. If an existing [status line](https://code.claude.com/docs/en/statusline#prompt-cache-fields)
   saves snapshots, use `DIR/cache-status/<session_id>.json` with just `session_id`,
