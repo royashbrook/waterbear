@@ -285,7 +285,7 @@ guard that is already running keeps its old code until its next start.
 |---|---|
 | `CLAUDE_RC_NAME` | internal id: tmux name + launchd label + id file (default `claude`; keep short, no spaces) |
 | `CLAUDE_RC_TITLE` | display title in the session list (default = NAME; may have spaces, e.g. `"Max - Ops"`) |
-| `CLAUDE_RC_NO_TITLE` | set `1` to omit the launch title and leave naming to Claude or `/rename`. The tmux name stays the same. Set `0` to use the saved title again (default). With `1`, keep `CLAUDE_RC_ARGS` to options, without a `--` terminator or a separate `--name`. |
+| `CLAUDE_RC_NO_TITLE` | set `1` to omit the launch title. The app still keeps the first name it shows for a session and does not follow `/rename` (seen with Claude Code 2.1.358), so this does not get you names that change there. The tmux name stays the same. Set `0` to use the saved title again (default). With `1`, keep `CLAUDE_RC_ARGS` to options, without a `--` terminator or a separate `--name`. |
 | `CLAUDE_RC_DIR` | working directory (default `$HOME`) |
 | `CLAUDE_RC_WAKE` | prompt typed on a FRESH respawn (identity / bootstrap) |
 | `CLAUDE_RC_RESUME` | `1` = resume the prior conversation by id instead of a fresh one |
